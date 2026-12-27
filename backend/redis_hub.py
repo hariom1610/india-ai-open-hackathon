@@ -80,6 +80,9 @@ class RedisHub:
         self._mem_locks: dict[str, tuple[str, float]] = {}  # key -> (owner, expire_mono)
         self._mem_windows: dict[str, deque[float]] = {}
         self._mem_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._mem_sim_states: dict[str, str] = {}
+        self._mem_active_matches: dict[str, str] = {}
+        self._mem_viewers: dict[str, dict[str, float]] = {}  # match_id -> {conn_id: expire_mono}
 
     @property
     def is_redis_connected(self) -> bool:
@@ -232,8 +235,142 @@ class RedisHub:
             return True, remaining, 0
 
     # ------------------------------------------------------------------
+    # Shared Simulator State & Active Match Pointer
+    # ------------------------------------------------------------------
+
+    async def set_simulator_state(self, match_id: str, state: str) -> None:
+        normalized = "paused" if state == "paused" else "running"
+        key = f"sim:state:{match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                await self._client.set(key, normalized)
+                return
+            except Exception as exc:
+                logger.warning("Redis set_simulator_state error: %s; using memory fallback.", exc)
+        async with self._mem_lock:
+            self._mem_sim_states[match_id] = normalized
+
+    async def get_simulator_state(self, match_id: str) -> str | None:
+        key = f"sim:state:{match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                val = await self._client.get(key)
+                if val in ("running", "paused"):
+                    return str(val)
+                return None
+            except Exception as exc:
+                logger.warning("Redis get_simulator_state error: %s; using memory fallback.", exc)
+        async with self._mem_lock:
+            return self._mem_sim_states.get(match_id)
+
+    async def set_active_match(self, base_match_id: str, active_match_id: str) -> None:
+        key = f"sim:active:{base_match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                await self._client.set(key, active_match_id)
+                return
+            except Exception as exc:
+                logger.warning("Redis set_active_match error: %s", exc)
+        async with self._mem_lock:
+            self._mem_active_matches[base_match_id] = active_match_id
+
+    async def get_active_match(self, base_match_id: str) -> str:
+        key = f"sim:active:{base_match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                val = await self._client.get(key)
+                if val:
+                    return str(val)
+            except Exception as exc:
+                logger.warning("Redis get_active_match error: %s", exc)
+        async with self._mem_lock:
+            return self._mem_active_matches.get(base_match_id, base_match_id)
+
+    # ------------------------------------------------------------------
+    # Distributed Viewer Presence (avoids AI spend with 0 viewers)
+    # ------------------------------------------------------------------
+
+    async def register_viewer(
+        self, match_id: str, conn_id: str, ttl_seconds: int = 60
+    ) -> None:
+        now_ms = int(time.time() * 1000)
+        expires_ms = now_ms + (max(5, ttl_seconds) * 1000)
+        key = f"viewers:{match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                pipe = self._client.pipeline()
+                pipe.zremrangebyscore(key, "-inf", now_ms)
+                pipe.zadd(key, {conn_id: expires_ms})
+                pipe.expire(key, max(30, ttl_seconds + 30))
+                await pipe.execute()
+                return
+            except Exception as exc:
+                logger.warning("Redis register_viewer error: %s; using memory fallback.", exc)
+        now_mono = time.monotonic()
+        async with self._mem_lock:
+            viewers = self._mem_viewers.setdefault(match_id, {})
+            viewers[conn_id] = now_mono + max(5, ttl_seconds)
+
+    async def remove_viewer(self, match_id: str, conn_id: str) -> None:
+        key = f"viewers:{match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                await self._client.zrem(key, conn_id)
+                return
+            except Exception as exc:
+                logger.warning("Redis remove_viewer error: %s", exc)
+        async with self._mem_lock:
+            viewers = self._mem_viewers.get(match_id)
+            if viewers:
+                viewers.pop(conn_id, None)
+                if not viewers:
+                    self._mem_viewers.pop(match_id, None)
+
+    async def get_viewer_count(self, match_id: str) -> int:
+        now_ms = int(time.time() * 1000)
+        key = f"viewers:{match_id}"
+        if self._using_redis and self._client is not None:
+            try:
+                pipe = self._client.pipeline()
+                pipe.zremrangebyscore(key, "-inf", now_ms)
+                pipe.zcard(key)
+                res = await pipe.execute()
+                return int(res[1] or 0)
+            except Exception as exc:
+                logger.warning("Redis get_viewer_count error: %s; using memory fallback.", exc)
+        now_mono = time.monotonic()
+        async with self._mem_lock:
+            viewers = self._mem_viewers.get(match_id)
+            if not viewers:
+                return 0
+            expired = [cid for cid, exp in viewers.items() if exp <= now_mono]
+            for cid in expired:
+                viewers.pop(cid, None)
+            if not viewers:
+                self._mem_viewers.pop(match_id, None)
+                return 0
+            return len(viewers)
+
+    # ------------------------------------------------------------------
     # Pub/Sub for match:{id}:events
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _enqueue_with_resync(
+        queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]
+    ) -> None:
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            # Make room for a resync sentinel so the WS handler catches up from store
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue.put_nowait({"type": "_resync", "reason": "queue_overflow"})
+            except asyncio.QueueFull:
+                pass
 
     async def publish_event(self, match_id: str, event: dict[str, Any]) -> None:
         channel = channel_for_match(match_id)
@@ -248,10 +385,7 @@ class RedisHub:
         async with self._mem_lock:
             subs = list(self._mem_subscribers.get(channel, ()))
         for q in subs:
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
+            self._enqueue_with_resync(q, event)
 
     @asynccontextmanager
     async def subscribe(
@@ -262,31 +396,73 @@ class RedisHub:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
 
         if self._using_redis and self._client is not None:
-            pubsub = self._client.pubsub()
-            await pubsub.subscribe(channel)
             stop_event = asyncio.Event()
+            ready_event = asyncio.Event()
 
             async def _pump() -> None:
+                backoff = 0.1
+                reconnect = False
+                pubsub: Any = None
                 try:
                     while not stop_event.is_set():
-                        msg = await pubsub.get_message(
-                            ignore_subscribe_messages=True,
-                            timeout=0.5,
-                        )
-                        if msg and msg.get("type") == "message":
-                            raw = msg.get("data")
-                            if isinstance(raw, str):
+                        try:
+                            pubsub = self._client.pubsub()
+                            await pubsub.subscribe(channel)
+                            if reconnect:
+                                self._enqueue_with_resync(
+                                    queue,
+                                    {"type": "_resync", "reason": "redis_reconnected"},
+                                )
+                            ready_event.set()
+                            backoff = 0.1
+                            while not stop_event.is_set():
+                                msg = await pubsub.get_message(
+                                    ignore_subscribe_messages=True,
+                                    timeout=0.5,
+                                )
+                                if msg and msg.get("type") == "message":
+                                    raw = msg.get("data")
+                                    if isinstance(raw, str):
+                                        try:
+                                            data = json.loads(raw)
+                                            self._enqueue_with_resync(queue, data)
+                                        except json.JSONDecodeError:
+                                            pass
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            reconnect = True
+                            ready_event.set()
+                            logger.warning(
+                                "Redis pubsub pump error on %s: %s; reconnecting in %.2fs",
+                                channel,
+                                exc,
+                                backoff,
+                            )
+                            if pubsub is not None:
                                 try:
-                                    data = json.loads(raw)
-                                    queue.put_nowait(data)
-                                except (json.JSONDecodeError, asyncio.QueueFull):
+                                    await pubsub.aclose()
+                                except Exception:
                                     pass
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning("Redis pubsub pump error on %s: %s", channel, exc)
+                                pubsub = None
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                            except asyncio.TimeoutError:
+                                pass
+                            backoff = min(2.0, backoff * 2.0)
+                finally:
+                    if pubsub is not None:
+                        try:
+                            await pubsub.unsubscribe(channel)
+                            await pubsub.aclose()
+                        except Exception:
+                            pass
 
             pump_task = asyncio.create_task(_pump())
+            try:
+                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
             try:
                 yield queue
             finally:
@@ -295,11 +471,6 @@ class RedisHub:
                 try:
                     await pump_task
                 except (asyncio.CancelledError, Exception):
-                    pass
-                try:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.aclose()
-                except Exception:
                     pass
             return
 

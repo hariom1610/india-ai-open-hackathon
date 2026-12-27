@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   MessageSquare,
@@ -10,7 +10,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { clearStoredAuth, getStoredUser } from "@/lib/api";
+import { api, clearStoredAuth, getStoredUser } from "@/lib/api";
 import {
   getWicketAlertPreference,
   requestWicketAlertPermission,
@@ -24,6 +24,7 @@ import { AskTab } from "./AskTab";
 import { AuthModal } from "./AuthModal";
 import { ChatTab } from "./ChatTab";
 import { LiveFeedTab } from "./LiveFeedTab";
+import { TransitionPanel } from "./motion";
 import { PredictTab } from "./PredictTab";
 import { ScoreboardHeader } from "./ScoreboardHeader";
 
@@ -36,12 +37,19 @@ interface Toast {
 }
 
 export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
+  const [activeMatchId, setActiveMatchId] = useState<string>(matchId);
   const [activeTab, setActiveTab] = useState<TabId>("live");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [wicketAlertsEnabled, setWicketAlertsEnabled] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const tablistRef = useRef<HTMLDivElement | null>(null);
+  const [pillStyle, setPillStyle] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+  });
 
   const pushToast = useCallback(
     (message: string, kind: Toast["kind"] = "info") => {
@@ -54,11 +62,34 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     []
   );
 
-  // Restore user and alert preferences safely on client
+  // Restore user and alert preferences safely on client + record at most 1 visit per browser per day
   useEffect(() => {
     setUser(getStoredUser());
     setWicketAlertsEnabled(getWicketAlertPreference());
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const lastDate = window.localStorage.getItem("krikbuzz_last_visit_date");
+      if (lastDate !== today) {
+        const returning = Boolean(window.localStorage.getItem("krikbuzz_has_visited"));
+        window.localStorage.setItem("krikbuzz_has_visited", "1");
+        window.localStorage.setItem("krikbuzz_last_visit_date", today);
+        void api.recordVisit(returning).catch(() => undefined);
+      }
+    } catch {
+      // Ignore storage errors
+    }
   }, []);
+
+  // Automatically sign user out when an authenticated API call returns 401
+  useEffect(() => {
+    const onAuthExpired = () => {
+      clearStoredAuth();
+      setUser(null);
+      pushToast("Your session expired. Please sign in again.", "warning");
+    };
+    window.addEventListener("krikbuzz:auth-expired", onAuthExpired);
+    return () => window.removeEventListener("krikbuzz:auth-expired", onAuthExpired);
+  }, [pushToast]);
 
   const wicketAlertsRef = useRef(wicketAlertsEnabled);
   wicketAlertsRef.current = wicketAlertsEnabled;
@@ -83,6 +114,14 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     [pushToast]
   );
 
+  const handleMatchSwitch = useCallback(
+    (newMatchId: string) => {
+      setActiveMatchId(newMatchId);
+      pushToast("New match started — switched to live feed.", "info");
+    },
+    [pushToast]
+  );
+
   const {
     scoreboard,
     balls,
@@ -94,9 +133,10 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     appendChatMessage,
     setLeaderboard,
   } = useMatchSocket({
-    matchId,
+    matchId: activeMatchId,
     onWicket: handleWicket,
     onWsError: handleWsError,
+    onMatchSwitch: handleMatchSwitch,
   });
 
   const tabs = useMemo(() => {
@@ -109,12 +149,12 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
         icon: Trophy,
       },
       { id: "chat", label: "Fan Chat", shortLabel: "Chat", icon: MessageSquare },
-      { id: "ask", label: "Ask the Match", shortLabel: "Ask AI", icon: Sparkles },
+      { id: "ask", label: "Ask the Match", shortLabel: "Ask", icon: Sparkles },
     ];
     if (user?.role === "admin") {
       base.push({
         id: "admin",
-        label: "Admin Panel",
+        label: "Admin",
         shortLabel: "Admin",
         icon: ShieldCheck,
       });
@@ -129,6 +169,27 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     }
   }, [activeTab, user?.role]);
 
+  // Sliding highlight behind the active tab
+  const updatePill = useCallback(() => {
+    const btn = tabRefs.current[activeTab];
+    const container = tablistRef.current;
+    if (!btn || !container) return;
+    setPillStyle({
+      left: btn.offsetLeft,
+      width: btn.offsetWidth,
+      ready: true,
+    });
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    updatePill();
+  }, [updatePill, tabs.length]);
+
+  useEffect(() => {
+    window.addEventListener("resize", updatePill);
+    return () => window.removeEventListener("resize", updatePill);
+  }, [updatePill]);
+
   const handleToggleWicketAlerts = async () => {
     if (wicketAlertsEnabled) {
       setWicketAlertsEnabled(false);
@@ -141,7 +202,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     if (permission === "granted") {
       setWicketAlertsEnabled(true);
       setWicketAlertPreference(true);
-      pushToast("Wicket alerts enabled!", "success");
+      pushToast("Wicket alerts enabled.", "success");
     } else if (permission === "unsupported") {
       pushToast("Notifications are not supported in this browser.", "warning");
     } else {
@@ -154,7 +215,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
 
   const handleAuthSuccess = (auth: AuthResponse) => {
     setUser(auth.user);
-    pushToast(`Welcome, ${auth.user.name}!`, "success");
+    pushToast(`Welcome, ${auth.user.name}.`, "success");
   };
 
   const handleLogout = () => {
@@ -183,7 +244,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
   };
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col bg-canvas text-ink">
       <ScoreboardHeader
         scoreboard={scoreboard}
         recentBalls={balls}
@@ -196,11 +257,11 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
         isLoading={isInitialLoading}
       />
 
-      {/* Offline Banner (Bonus 1 PWA) */}
+      {/* Offline Banner */}
       {connectionStatus === "offline" && (
         <div
           role="status"
-          className="border-b border-rose-500/30 bg-rose-950/70 px-4 py-2 text-center text-xs font-medium text-rose-200"
+          className="border-b border-wicket-line bg-wicket-tint px-4 py-2 text-center text-xs font-medium text-wicket"
         >
           <span className="inline-flex items-center gap-1.5">
             <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -211,12 +272,23 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
 
       {/* Main Content Container */}
       <main className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 sm:px-6 sm:py-5 pb-12">
-        {/* Keyboard-accessible Glass Tablist */}
+        {/* Keyboard-accessible Tablist with Sliding Active Background */}
         <div
+          ref={tablistRef}
           role="tablist"
           aria-label="Match sections"
-          className="glass-panel mb-5 flex items-center gap-1.5 overflow-x-auto rounded-2xl p-1.5"
+          className="kb-surface relative mb-5 flex items-center gap-1 overflow-x-auto rounded-xl p-1"
         >
+          {pillStyle.ready && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1 bottom-1 rounded-lg bg-primary transition-all duration-200 ease-out"
+              style={{
+                left: `${pillStyle.left}px`,
+                width: `${pillStyle.width}px`,
+              }}
+            />
+          )}
           {tabs.map((tab, idx) => {
             const Icon = tab.icon;
             const selected = activeTab === tab.id;
@@ -234,10 +306,10 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setActiveTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className={`inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-semibold transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-white/30 sm:text-sm ${
+                className={`relative z-10 inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors duration-150 sm:px-3 sm:text-sm ${
                   selected
-                    ? "accent-btn font-bold"
-                    : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    ? "text-on-accent"
+                    : "text-muted hover:text-ink"
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -248,7 +320,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
           })}
         </div>
 
-        {/* Active Tab Panel */}
+        {/* Active Tab Panel with TransitionPanel */}
         <div
           id={`panel-${activeTab}`}
           role="tabpanel"
@@ -256,42 +328,44 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
           tabIndex={0}
           className="focus:outline-none"
         >
-          {activeTab === "live" && (
-            <LiveFeedTab
-              scoreboard={scoreboard}
-              balls={balls}
-              inningsSummaries={inningsSummaries}
-              isLoading={isInitialLoading}
-            />
-          )}
-          {activeTab === "predict" && (
-            <PredictTab
-              matchId={matchId}
-              scoreboard={scoreboard}
-              balls={balls}
-              leaderboard={leaderboard}
-              user={user}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onLeaderboardRefresh={setLeaderboard}
-            />
-          )}
-          {activeTab === "chat" && (
-            <ChatTab
-              matchId={matchId}
-              messages={chatMessages}
-              user={user}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onMessageSent={appendChatMessage}
-            />
-          )}
-          {activeTab === "ask" && <AskTab matchId={matchId} />}
-          {activeTab === "admin" && user?.role === "admin" && (
-            <AdminTab
-              matchId={matchId}
-              scoreboard={scoreboard}
-              recentBalls={balls}
-            />
-          )}
+          <TransitionPanel activeKey={activeTab}>
+            {activeTab === "live" && (
+              <LiveFeedTab
+                scoreboard={scoreboard}
+                balls={balls}
+                inningsSummaries={inningsSummaries}
+                isLoading={isInitialLoading}
+              />
+            )}
+            {activeTab === "predict" && (
+              <PredictTab
+                matchId={activeMatchId}
+                scoreboard={scoreboard}
+                balls={balls}
+                leaderboard={leaderboard}
+                user={user}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onLeaderboardRefresh={setLeaderboard}
+              />
+            )}
+            {activeTab === "chat" && (
+              <ChatTab
+                matchId={activeMatchId}
+                messages={chatMessages}
+                user={user}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onMessageSent={appendChatMessage}
+              />
+            )}
+            {activeTab === "ask" && <AskTab matchId={activeMatchId} />}
+            {activeTab === "admin" && user?.role === "admin" && (
+              <AdminTab
+                matchId={activeMatchId}
+                scoreboard={scoreboard}
+                recentBalls={balls}
+              />
+            )}
+          </TransitionPanel>
         </div>
       </main>
 
@@ -304,17 +378,17 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
           {toasts.map((toast) => {
             const palette =
               toast.kind === "success"
-                ? "border-emerald-500/40 bg-emerald-950/95 text-emerald-100"
+                ? "border-primary-line bg-primary-tint text-primary"
                 : toast.kind === "warning"
-                ? "border-amber-500/40 bg-amber-950/95 text-amber-100"
+                ? "border-six-line bg-six-tint text-six"
                 : toast.kind === "error"
-                ? "border-rose-500/40 bg-rose-950/95 text-rose-100"
-                : "border-slate-700 bg-slate-900/95 text-slate-100";
+                ? "border-wicket-line bg-wicket-tint text-wicket"
+                : "border-line bg-surface text-ink";
 
             return (
               <div
                 key={toast.id}
-                className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-xl backdrop-blur ${palette}`}
+                className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${palette}`}
               >
                 <span>{toast.message}</span>
                 <button
@@ -323,7 +397,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
                     setToasts((prev) => prev.filter((t) => t.id !== toast.id))
                   }
                   aria-label="Dismiss notification"
-                  className="opacity-70 hover:opacity-100"
+                  className="opacity-75 hover:opacity-100"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>

@@ -79,10 +79,10 @@ Want the deeper story (plus plain-English answers to tough technical questions)?
    docker compose up --build
    ```
 
-   - **App (PWA):** `http://localhost:3000`
-   - **API & WebSocket Gateway:** `http://localhost:8080`
+   - **App, API & WebSocket Gateway (Nginx):** `http://localhost:8080`
    - **Health Check:** `http://localhost:8080/api/health`
-   - **Live AI Quota Dashboard:** `http://localhost:8080/api/health/quota`
+   - **AI Quota Dashboard (Admin-only):** `http://localhost:8080/api/health/quota`
+   - **Simulator Auto-Start:** Defaults to `false` in Docker Compose (`SIMULATOR_AUTO_START=false`) so no AI quota is spent with zero viewers. Sign in as admin to start the stream or fire instant balls.
 
 ### Option 2: Quick Local Run (No Docker or Cloud DB Needed)
 
@@ -106,24 +106,23 @@ npm run dev
 
 We didn't just assume it holds up — we tested it.
 
-### Contract & Safety Tests
+### Backend Tests & Contract Sync
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_contract.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_contract_sync.py tests/test_contract.py tests/test_phase1_reliability.py tests/test_phase2_safety_ai_rules.py tests/test_phase4_product.py -v
 ```
-**12 passed, 0 failed.** Covers health checks, 3-tier AI quotas, role permissions (`401`/`403`/`200`), signup role-escalation protection, exact overs/run-rate math (including wides and no-balls), prediction locking (`409`) and `10`/`3`/`0` scoring, chat rate limiting (`429`) and moderation (`422`), grounded Q&A with prompt-injection refusals, and deterministic AI fallbacks.
+**38 passed, 0 failed** (run in memory/fallback mode with no real AI key). Covers contract drift between Python and TypeScript, health & security headers, admin-only AI quota (`401`/`403`/`200`), role-escalation protection, exact overs/run-rate math (wides/no-balls), match restart (`match_switch`), shared Redis pause state, locked emission & strike rotation, trusted proxy IP resolution, queue-overflow & Redis pub/sub resync, fail-closed moderation, selective AI commentary (4/6/W/over-end), Tier 1 → Tier 2 cascade, Ask rate limiting, zero-viewer AI guard, cross-match leaderboard without exposing `user_id`, and privacy-minimal metrics.
 
-### 50-Fan Load & Reconnect Test
+### Frontend Tests & Build
 ```powershell
-# Local self-contained run:
-.\.venv\Scripts\python.exe tests\load_test_ws.py
-
-# Against Docker Compose / Nginx:
-.\.venv\Scripts\python.exe tests\load_test_ws.py --url ws://localhost:8080/ws
+cd frontend
+npm test
+npm run build
 ```
-With **50 concurrent fans** and **10 deliberately kicked offline for 7 seconds**:
-- Connected: **50 / 50** in **215.8 ms**
-- Live delivery spread (1st fan → 50th fan): **25.9 ms avg, 58.5 ms max** (target was under 1,000 ms)
-- Missed balls: **0** · Duplicate balls: **0** · Out-of-order balls: **0**
+**4 passed, 0 failed** (`src/lib/socketState.test.ts` testing the real reconnect, dedup, and match-restart cursor reset code extracted from `useMatchSocket.ts`). Production Next.js 15 build exits 0.
+
+### Multi-Server & Load Test (NOT VERIFIED in this environment)
+Production `nginx/nginx.conf` caps WebSocket connections at **20 per IP**. For single-machine load testing with 50 clients, use the test-only config `nginx/nginx.loadtest.conf` (raises `ws_conn_limit` to `100` — do not use in production) and start the simulator explicitly via admin `/api/matches/demo/simulate`.
+Live Docker Compose, local Supabase multi-server tests (`tests/test_multiserver_integration.py`), and the 50-client Nginx load test are **NOT VERIFIED** locally because the Docker daemon was not running during this run.
 
 ### Security Audit
 See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) — **PASS (0 Critical, 0 High remaining)**. All 11 findings (2 High, 6 Medium, 3 Low) were fixed and re-checked.
@@ -165,8 +164,9 @@ See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) — **PASS (0 Critical, 0 High rema
 
 ---
 
-## What We'd Build Next
+## Later (Proposal — Not Built Yet)
 
-- Swap in live cricket data feeds (like CricAPI or Opta) alongside the demo simulator.
-- Add multilingual voice commentary and background Web Push (VAPID) notifications.
-- Move to multi-region Kubernetes autoscaling with Prometheus/Grafana dashboards for real tournament traffic.
+- **Match list:** Browse multiple live, upcoming, and completed matches from a dedicated selector screen backed by `GET /api/matches` with per-match URLs (`/matches/[id]`).
+- **Real live-score data:** Add a provider adapter behind the existing `StoreProtocol` and `Ball` contract (e.g., CricAPI or licensed feed) so simulated and live matches share the same gap-free WebSocket pipeline and grounded Q&A.
+- **Sharing:** Add lightweight share links for match moments (wickets, milestones, final result) and prediction leaderboard cards using the Web Share API with clean Open Graph metadata.
+- **Push notifications:** Extend the existing service worker with VAPID Web Push subscriptions stored in Postgres so opted-in fans receive wicket and innings-end alerts even when the tab is closed.

@@ -208,6 +208,23 @@ ALTER TABLE public.predictions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.innings_summaries ENABLE ROW LEVEL SECURITY;
 
+-- Privacy-minimal daily visit counters (no PII)
+CREATE TABLE IF NOT EXISTS public.daily_visits (
+    visit_date DATE PRIMARY KEY,
+    return_visits INTEGER NOT NULL DEFAULT 0,
+    total_visits INTEGER NOT NULL DEFAULT 0
+);
+ALTER TABLE public.daily_visits ENABLE ROW LEVEL SECURITY;
+
+-- Durable daily AI quota counters (survive Redis restarts)
+CREATE TABLE IF NOT EXISTS public.ai_quota_daily (
+    quota_date DATE NOT NULL,
+    tier TEXT NOT NULL,
+    rpd_used INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (quota_date, tier)
+);
+ALTER TABLE public.ai_quota_daily ENABLE ROW LEVEL SECURITY;
+
 -- ---- profiles ----
 -- Authenticated users may read only their own profile
 DROP POLICY IF EXISTS "profiles_select_own" ON public.profiles;

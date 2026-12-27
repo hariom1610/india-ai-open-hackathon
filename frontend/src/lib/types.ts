@@ -58,6 +58,8 @@ export interface LoginRequest {
 export interface AuthResponse {
   token: string;
   user: UserProfile;
+  email_confirmation_required?: boolean;
+  message?: string | null;
 }
 
 export interface Match {
@@ -127,6 +129,10 @@ export interface Scoreboard {
   target?: number | null;
   required_run_rate?: number | null;
   status: MatchStatus;
+  result?: string | null;
+  predictions_open?: boolean;
+  open_prediction_innings?: InningsNumber | null;
+  open_prediction_over?: number | null;
   last_seq: number;
   batters: BatterStats[];
   bowler?: BowlerStats | null;
@@ -152,10 +158,11 @@ export interface PredictionRecord {
 
 export interface LeaderboardEntry {
   rank: number;
-  user_id: string;
+  user_id?: string | null;
   user_name: string;
   points: number;
   predictions_scored: number;
+  is_self?: boolean;
 }
 
 export interface LeaderboardResponse {
@@ -176,6 +183,23 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface ChatHistoryResponse {
+  match_id: string;
+  messages: ChatMessage[];
+}
+
+export interface InningsSummaryRecord {
+  match_id: string;
+  innings: InningsNumber;
+  highlights: Record<string, unknown> | string[];
+  created_at?: string | null;
+}
+
+export interface InningsSummariesResponse {
+  match_id: string;
+  summaries: InningsSummaryRecord[];
+}
+
 export interface AskRequest {
   question: string;
 }
@@ -190,6 +214,18 @@ export interface SimulateResponse {
   status: "started" | "running" | "stopped" | "ok";
   match_id: string;
   message?: string | null;
+}
+
+export interface VisitMetricRequest {
+  returning?: boolean;
+}
+
+export interface AdminMetricsResponse {
+  total_predictions: number;
+  unique_predictors: number;
+  predictions_per_fan: number;
+  return_visits_today: number;
+  return_visits_total: number;
 }
 
 export interface WsBallEvent {
@@ -250,6 +286,13 @@ export interface WsScoreboardEvent {
   scoreboard: Scoreboard;
 }
 
+export interface WsMatchSwitchEvent {
+  type: "match_switch";
+  match_id: string;
+  new_match_id: string;
+  reason?: string | null;
+}
+
 export interface WsErrorEvent {
   type: "error";
   code: string;
@@ -263,6 +306,7 @@ export type WsEvent =
   | WsInningsSummaryEvent
   | WsChatMessageEvent
   | WsScoreboardEvent
+  | WsMatchSwitchEvent
   | WsErrorEvent;
 
 export type ConnectionStatus = "live" | "reconnecting" | "offline";

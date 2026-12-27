@@ -7,6 +7,12 @@ import {
   loadCachedSnapshot,
   saveCachedSnapshot,
 } from "./offlineCache";
+import {
+  buildWsUrl,
+  computeReconnectDelayMs,
+  createEmptyMatchCursor,
+  mergeBallIntoFeed,
+} from "./socketState";
 import type {
   Ball,
   ChatMessage,
@@ -17,22 +23,11 @@ import type {
   WsInningsSummaryEvent,
 } from "./types";
 
-function buildWsUrl(matchId: string, since: number): string {
-  const rawBase = (
-    process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws"
-  ).replace(/\/+$/, "");
-  const wsEndpoint = rawBase.endsWith("/ws") ? rawBase : `${rawBase}/ws`;
-  const params = new URLSearchParams({
-    matchId,
-    since: String(since),
-  });
-  return `${wsEndpoint}?${params.toString()}`;
-}
-
 export interface UseMatchSocketOptions {
   matchId: string;
   onWicket?: (ball: Ball) => void;
   onWsError?: (code: string, message: string) => void;
+  onMatchSwitch?: (newMatchId: string) => void;
 }
 
 export interface UseMatchSocketState {
@@ -53,6 +48,7 @@ export function useMatchSocket({
   matchId,
   onWicket,
   onWsError,
+  onMatchSwitch,
 }: UseMatchSocketOptions): UseMatchSocketState {
   const [scoreboard, setScoreboard] = useState<Scoreboard | null>(null);
   const [balls, setBalls] = useState<Ball[]>([]);
@@ -72,9 +68,11 @@ export function useMatchSocket({
   const ballsRef = useRef<Ball[]>([]);
   const onWicketRef = useRef(onWicket);
   const onWsErrorRef = useRef(onWsError);
+  const onMatchSwitchRef = useRef(onMatchSwitch);
 
   onWicketRef.current = onWicket;
   onWsErrorRef.current = onWsError;
+  onMatchSwitchRef.current = onMatchSwitch;
 
   const persist = useCallback(
     (nextSeq: number, nextScoreboard: Scoreboard | null, nextBalls: Ball[]) => {
@@ -85,30 +83,28 @@ export function useMatchSocket({
 
   const mergeBall = useCallback(
     (ball: Ball, isLivePush: boolean, nextScoreboard?: Scoreboard) => {
-      if (seenSeqRef.current.has(ball.seq)) {
-        if (nextScoreboard) {
-          scoreboardRef.current = nextScoreboard;
-          setScoreboard(nextScoreboard);
-        }
+      const merged = mergeBallIntoFeed(
+        ballsRef.current,
+        seenSeqRef.current,
+        lastSeqRef.current,
+        scoreboardRef.current,
+        ball,
+        nextScoreboard
+      );
+      seenSeqRef.current = merged.seenSeq;
+      if (nextScoreboard) {
+        scoreboardRef.current = merged.scoreboard;
+        setScoreboard(merged.scoreboard);
+      }
+      if (!merged.inserted) {
         return false;
       }
 
-      seenSeqRef.current.add(ball.seq);
-      const nextBalls = [ball, ...ballsRef.current].sort((a, b) => b.seq - a.seq);
-      ballsRef.current = nextBalls;
-      setBalls(nextBalls);
-
-      const nextSeq = Math.max(lastSeqRef.current, ball.seq);
-      lastSeqRef.current = nextSeq;
-      setLastSeq(nextSeq);
-
-      const resolvedScoreboard = nextScoreboard ?? scoreboardRef.current;
-      if (nextScoreboard) {
-        scoreboardRef.current = nextScoreboard;
-        setScoreboard(nextScoreboard);
-      }
-
-      persist(nextSeq, resolvedScoreboard, nextBalls);
+      ballsRef.current = merged.balls;
+      setBalls(merged.balls);
+      lastSeqRef.current = merged.lastSeq;
+      setLastSeq(merged.lastSeq);
+      persist(merged.lastSeq, merged.scoreboard, merged.balls);
 
       if (isLivePush && ball.is_wicket && onWicketRef.current) {
         onWicketRef.current(ball);
@@ -127,6 +123,21 @@ export function useMatchSocket({
   // Hydrate from IndexedDB/localStorage and fetch initial REST state
   useEffect(() => {
     let cancelled = false;
+
+    // Reset per-match cursor refs when switching to a new match ID
+    const emptyCursor = createEmptyMatchCursor();
+    seenSeqRef.current = emptyCursor.seenSeq;
+    seenChatIdsRef.current = new Set();
+    lastSeqRef.current = emptyCursor.lastSeq;
+    scoreboardRef.current = emptyCursor.scoreboard;
+    ballsRef.current = emptyCursor.balls;
+    setLastSeq(0);
+    setBalls([]);
+    setScoreboard(null);
+    setChatMessages([]);
+    setInningsSummaries([]);
+    setIsHydrated(false);
+    setIsInitialLoading(true);
 
     async function hydrate() {
       const cached = await loadCachedSnapshot(matchId);
@@ -148,18 +159,29 @@ export function useMatchSocket({
       }
       setIsHydrated(true);
 
-      // Fetch balls & leaderboard in parallel (best-effort if offline)
+      // Fetch scoreboard, balls, leaderboard, chat history, and innings summaries in parallel
       try {
-        const [ballsRes, lbRes] = await Promise.all([
-          api.getBalls(matchId, 0),
-          api.getLeaderboard(matchId),
-        ]);
+        const [sbRes, ballsRes, lbRes, chatRes, summariesRes] =
+          await Promise.allSettled([
+            api.getScoreboard(matchId),
+            api.getBalls(matchId, 0),
+            api.getLeaderboard(matchId),
+            api.getChatMessages(matchId, 50),
+            api.getSummaries(matchId),
+          ]);
         if (cancelled) return;
 
-        if (ballsRes.balls.length > 0) {
+        let nextScoreboard = scoreboardRef.current;
+        if (sbRes.status === "fulfilled") {
+          nextScoreboard = sbRes.value;
+          scoreboardRef.current = nextScoreboard;
+          setScoreboard(nextScoreboard);
+        }
+
+        if (ballsRes.status === "fulfilled" && ballsRes.value.balls.length > 0) {
           const map = new Map<number, Ball>();
           for (const b of ballsRef.current) map.set(b.seq, b);
-          for (const b of ballsRes.balls) {
+          for (const b of ballsRes.value.balls) {
             seenSeqRef.current.add(b.seq);
             map.set(b.seq, b);
           }
@@ -169,10 +191,36 @@ export function useMatchSocket({
           const maxSeq = merged[0]?.seq ?? lastSeqRef.current;
           lastSeqRef.current = maxSeq;
           setLastSeq(maxSeq);
-          persist(maxSeq, scoreboardRef.current, merged);
+          persist(maxSeq, nextScoreboard, merged);
+        } else if (nextScoreboard) {
+          persist(
+            Math.max(lastSeqRef.current, nextScoreboard.last_seq || 0),
+            nextScoreboard,
+            ballsRef.current
+          );
         }
 
-        setLeaderboard(lbRes.leaderboard);
+        if (lbRes.status === "fulfilled") {
+          setLeaderboard(lbRes.value.leaderboard);
+        }
+
+        if (chatRes.status === "fulfilled") {
+          const msgs = chatRes.value.messages;
+          msgs.forEach((m) => seenChatIdsRef.current.add(m.id));
+          setChatMessages(msgs);
+        }
+
+        if (summariesRes.status === "fulfilled") {
+          const mapped: WsInningsSummaryEvent[] = summariesRes.value.summaries.map(
+            (s) => ({
+              type: "innings_summary",
+              match_id: s.match_id,
+              innings: s.innings,
+              highlights: s.highlights,
+            })
+          );
+          setInningsSummaries(mapped);
+        }
       } catch {
         // Offline or backend unavailable; cached state remains visible
       } finally {
@@ -212,10 +260,9 @@ export function useMatchSocket({
         return;
       }
       setConnectionStatus("reconnecting");
-      const baseDelay = Math.min(15000, 1000 * Math.pow(2, retryAttempt));
-      const jitter = Math.floor(Math.random() * 400);
+      const delay = computeReconnectDelayMs(retryAttempt);
       retryAttempt += 1;
-      reconnectTimer = setTimeout(connect, baseDelay + jitter);
+      reconnectTimer = setTimeout(connect, delay);
     };
 
     const handleEvent = (event: WsEvent) => {
@@ -277,6 +324,12 @@ export function useMatchSocket({
           lastSeqRef.current = nextSeq;
           setLastSeq(nextSeq);
           persist(nextSeq, event.scoreboard, ballsRef.current);
+          break;
+        }
+        case "match_switch": {
+          if (event.new_match_id && event.new_match_id !== matchId) {
+            onMatchSwitchRef.current?.(event.new_match_id);
+          }
           break;
         }
         case "error": {

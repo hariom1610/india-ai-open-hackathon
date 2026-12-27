@@ -55,13 +55,22 @@ flowchart TD
     T2 -->|"Quota full"| FB
 ```
 
-**In plain English:** If the main commentator is busy, the backup commentator steps in. If *every* AI quota is used up for the day, pre-built smart templates and our Python stats engine take over seamlessly. The match never breaks and fans never see an error screen.
+**In plain English:** AI commentary runs **only** for fours, sixes, wickets, and over ends — and **only** when at least one viewer is connected (tracked in Redis sorted sets with expiry across both API servers). Routine balls and zero-viewer periods use deterministic templates immediately with zero AI calls. If Tier 1 is busy or out of quota, commentary and chat moderation cascade to Tier 2. For chat moderation, if AI moderation is configured/expected and both tiers are unavailable or return malformed JSON, the message is **held/rejected (`503` / `422`)** rather than posted unmoderated. Daily AI RPD counters are persisted in Postgres (`public.ai_quota_daily`) so limits survive restarts even when Redis AOF is off.
 
 | Tier | Model (Default) | RPM | TPM | RPD | Job | If Quota Runs Out |
 |---|---|---:|---:|---:|---|---|
-| Tier 1 | `gemini-3.1-flash-lite` | 13 | 240,000 | 450 | Ball commentary & chat moderation | Template commentary / lexicon filter |
-| Tier 2 | `gemini-3.5-flash-lite` | 13 | 250,000 | 500 | "Ask the Match" & Tier 1 overflow | Deterministic SQL/Python stats formatter |
-| Tier 3 | `helium` | 4 | 250,000 | 18 | Innings summaries | Cascade to Tier 2, then top-3 SQL highlights |
+| Tier 1 | `gemini-3.1-flash-lite` | 13 | 240,000 | 450 | Key-event commentary (4/6/W/over-end) & chat moderation | Cascade to Tier 2 |
+| Tier 2 | `gemini-3.5-flash-lite` | 13 | 250,000 | 500 | "Ask the Match" & Tier 1 overflow | Deterministic stats (Q&A/commentary); **fail-closed (`503`)** for moderation |
+| Tier 3 | `helium` | 4 | 250,000 | 18 | Innings summaries (when viewers > 0) | Cascade to Tier 2, then top-3 deterministic highlights |
+
+*Note: Model tier names are hidden from public API responses (`AskResponse` and innings summaries REST/WS) and exposed only on the admin-only `GET /api/health/quota` endpoint.*
+
+### Match Restart & Cross-Match Leaderboard
+When a simulated match completes its second innings and restarts, `BallSimulator` marks the finished match `completed`, creates a new match ID (`<base>-run-<timestamp>-<hex>`), preserves all prior balls and predictions, and emits a typed `match_switch` WebSocket event. Clients reset their local cursor via `createEmptyMatchCursor()` and reconnect cleanly at `since=0` on the new match ID — never reusing sequence numbers or freezing the feed.
+
+### Verification Status
+- **Verified locally (unit/contract/reliability):** 38 backend pytest checks (memory/fallback mode, no real AI key) and 4 frontend `node --test` checks on the real `socketState.ts` reconnect & restart helpers, plus `npm run build`.
+- **NOT VERIFIED locally:** Docker image builds, live local Supabase + Redis + 2-server integration test (`tests/test_multiserver_integration.py`), and 50-client load test through `nginx/nginx.loadtest.conf` (Docker daemon was not running in this environment).
 
 ---
 

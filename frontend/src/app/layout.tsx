@@ -3,13 +3,13 @@ import { ServiceWorkerRegister } from "@/components/ServiceWorkerRegister";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Krikbuzz Live — Real-Time AI Cricket Companion",
+  title: "Krikbuzz Live — Real-Time Cricket Companion",
   description:
-    "Live ball-by-ball cricket scoreboard, AI commentary, over predictions, fan chat, and grounded Ask the Match Q&A.",
+    "Live ball-by-ball cricket scoreboard, commentary, over predictions, fan chat, and grounded Ask the Match Q&A.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
-    statusBarStyle: "black-translucent",
+    statusBarStyle: "default",
     title: "Krikbuzz Live",
   },
   icons: {
@@ -22,7 +22,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#020811",
+  themeColor: "#F7F5EF",
   width: "device-width",
   initialScale: 1,
 };
@@ -33,17 +33,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" data-theme="emerald" className="dark">
-      <body className="antialiased selection:bg-emerald-500/30 selection:text-white">
-        {/* 3D Atmospheric Glass Backdrop */}
-        <div className="ambient-stage" aria-hidden="true">
-          <div className="ambient-grid" />
-          <div className="ambient-orb ambient-orb-1" />
-          <div className="ambient-orb ambient-orb-2" />
-          <div className="ambient-orb ambient-orb-3" />
-        </div>
+    <html lang="en">
+      <body className="antialiased bg-canvas text-ink selection:bg-primary-tint selection:text-ink">
         <ServiceWorkerRegister />
-        <div className="relative z-10">{children}</div>
+        <div>{children}</div>
       </body>
     </html>
   );
