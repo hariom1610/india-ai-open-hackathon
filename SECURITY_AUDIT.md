@@ -73,7 +73,28 @@
 
 ---
 
-## 4. Verification Performed
+## 4. Re-Check Update (Phase 5 — 2026-12-28)
+
+### Additional Hardening Verified in Code & Tests
+- **Fail-closed moderation:** `moderate_chat()` now cascades Tier 1 → Tier 2 and rejects (`503`) when AI moderation is configured/required and unavailable or out of quota (`tests/test_phase2_safety_ai_rules.py`).
+- **Admin-only quota & metrics:** `GET /api/health/quota` and `GET /api/admin/metrics` require `require_admin` (`401` unauthenticated, `403` fan, `200` admin).
+- **Ask & Visit rate limits:** `POST /api/matches/{id}/ask` is rate-limited per user ID or trusted client IP; `POST /api/metrics/visit` is rate-limited per IP (10/min).
+- **Public data minimization:** Public leaderboard responses (`GET /api/leaderboard`, `GET /api/matches/{id}/leaderboard`) omit `user_id` and expose only `is_self` when authenticated. Public `AskResponse` and innings summaries omit internal `model_tier`.
+- **Trusted proxy IP extraction:** `resolve_client_ip()` trusts `X-Real-IP` / `X-Forwarded-For` only when the peer IP is in `TRUSTED_PROXY_IPS`.
+- **Git history secret scan:** Searched `git log --all` for `AIza`, `eyJhbGciOi`, `postgres://`, and `service_role` tokens — **0 secret matches found**.
+- **Supabase email confirmation:** `AuthService.signup()` returns `email_confirmation_required=True` with empty token instead of logging users in without a session.
+
+### Open / Not Run Checks (Honest Status)
+| Check | Status | Notes |
+| --- | --- | --- |
+| `pip-audit -r backend/requirements.txt` | **NOT RUN** | `pip_audit` is not installed in the local `.venv` and outbound package install is blocked in this sandbox. |
+| `npm audit --omit=dev` (in `frontend/`) | **NOT RUN** | Registry audit endpoint returned `403 Forbidden` (blocked by sandbox network policy). |
+| Multi-server live Supabase + Redis & Nginx load test | **NOT VERIFIED** | Docker Desktop daemon is not running locally (`npipe:////./pipe/docker_engine` unavailable). |
+| Docker image builds (`backend/Dockerfile`, `frontend/Dockerfile`) | **NOT VERIFIED** | Docker daemon not running locally; configured in `.github/workflows/ci.yml`. |
+
+---
+
+## 5. Verification Performed
 
 - **Static Scans:**
   - Verified zero SQL string interpolation/formatting across `backend/`, `supabase/`, `shared/`.

@@ -137,11 +137,21 @@ class StoreProtocol(Protocol):
     async def get_unscored_predictions_for_over(
         self, match_id: str, innings: InningsNumber, over_num: int
     ) -> list[PredictionRecord]: ...
+    async def get_all_unscored_predictions(
+        self, match_id: str
+    ) -> list[PredictionRecord]: ...
     async def get_user_predictions(
         self, match_id: str, user_id: str
     ) -> list[PredictionRecord]: ...
     async def score_prediction_record(self, prediction_id: int, points: int) -> None: ...
     async def get_leaderboard(self, match_id: str) -> list[LeaderboardEntry]: ...
+    async def get_all_time_leaderboard(self) -> list[LeaderboardEntry]: ...
+
+    # Privacy-minimal Metrics & Durable AI Daily Quota
+    async def record_visit(self, returning: bool = False) -> None: ...
+    async def get_admin_metrics(self) -> dict[str, Any]: ...
+    async def get_daily_ai_rpd(self, quota_date: str, tier: str) -> int: ...
+    async def increment_daily_ai_rpd(self, quota_date: str, tier: str) -> int: ...
 
     # Chat
     async def add_chat_message(
@@ -177,6 +187,8 @@ class MemoryStore:
         self._chat: dict[str, list[ChatMessage]] = {}
         self._chat_id_seq = 0
         self._summaries: dict[tuple[str, int], dict[str, Any]] = {}
+        self._daily_visits: dict[str, dict[str, int]] = {}
+        self._ai_rpd_daily: dict[tuple[str, str], int] = {}
         self._admin_email = admin_email.strip().lower()
         self._admin_password = admin_password
 
@@ -399,6 +411,16 @@ class MemoryStore:
                 and not p.scored
             ]
 
+    async def get_all_unscored_predictions(
+        self, match_id: str
+    ) -> list[PredictionRecord]:
+        async with self._lock:
+            return [
+                p
+                for p in self._predictions
+                if p.match_id == match_id and not p.scored
+            ]
+
     async def get_user_predictions(
         self, match_id: str, user_id: str
     ) -> list[PredictionRecord]:
@@ -446,6 +468,67 @@ class MemoryStore:
                 )
                 for idx, (uid, name, pts, cnt) in enumerate(rows)
             ]
+
+    async def get_all_time_leaderboard(self) -> list[LeaderboardEntry]:
+        async with self._lock:
+            totals: dict[str, tuple[int, int]] = {}
+            for p in self._predictions:
+                if not p.scored:
+                    continue
+                pts, cnt = totals.get(p.user_id, (0, 0))
+                totals[p.user_id] = (pts + (p.points or 0), cnt + 1)
+
+            rows = []
+            for uid, (pts, cnt) in totals.items():
+                prof = self._profiles.get(uid)
+                name = prof.name if prof else "Fan"
+                rows.append((uid, name, pts, cnt))
+
+            rows.sort(key=lambda r: (-r[2], -r[3], r[1].lower()))
+            return [
+                LeaderboardEntry(
+                    rank=idx + 1,
+                    user_id=uid,
+                    user_name=name,
+                    points=pts,
+                    predictions_scored=cnt,
+                )
+                for idx, (uid, name, pts, cnt) in enumerate(rows)
+            ]
+
+    async def record_visit(self, returning: bool = False) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        async with self._lock:
+            row = self._daily_visits.setdefault(today, {"return_visits": 0, "total_visits": 0})
+            row["total_visits"] += 1
+            if returning:
+                row["return_visits"] += 1
+
+    async def get_admin_metrics(self) -> dict[str, Any]:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        async with self._lock:
+            total_preds = len(self._predictions)
+            unique_fans = len({p.user_id for p in self._predictions})
+            ppf = round(total_preds / unique_fans, 2) if unique_fans > 0 else 0.0
+            today_row = self._daily_visits.get(today, {"return_visits": 0, "total_visits": 0})
+            total_returns = sum(v["return_visits"] for v in self._daily_visits.values())
+            return {
+                "total_predictions": total_preds,
+                "unique_predictors": unique_fans,
+                "predictions_per_fan": ppf,
+                "return_visits_today": today_row["return_visits"],
+                "return_visits_total": total_returns,
+            }
+
+    async def get_daily_ai_rpd(self, quota_date: str, tier: str) -> int:
+        async with self._lock:
+            return self._ai_rpd_daily.get((quota_date, tier), 0)
+
+    async def increment_daily_ai_rpd(self, quota_date: str, tier: str) -> int:
+        async with self._lock:
+            key = (quota_date, tier)
+            self._ai_rpd_daily[key] = self._ai_rpd_daily.get(key, 0) + 1
+            return self._ai_rpd_daily[key]
 
     async def add_chat_message(
         self, match_id: str, user_id: str, user_name: str, text: str
@@ -918,6 +1001,35 @@ class PostgresStore:
             for r in rows
         ]
 
+    async def get_all_unscored_predictions(
+        self, match_id: str
+    ) -> list[PredictionRecord]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, match_id, user_id::text AS user_id,
+                       innings, over_num, bucket, points, scored, created_at
+                FROM public.predictions
+                WHERE match_id = $1 AND scored = FALSE
+                """,
+                match_id,
+            )
+        return [
+            PredictionRecord(
+                id=int(r["id"]),
+                match_id=str(r["match_id"]),
+                user_id=str(r["user_id"]),
+                innings=int(r["innings"]),
+                over_num=int(r["over_num"]),
+                bucket=r["bucket"],
+                points=r["points"],
+                scored=bool(r["scored"]),
+                created_at=_to_iso(r["created_at"]),
+            )
+            for r in rows
+        ]
+
     async def get_user_predictions(
         self, match_id: str, user_id: str
     ) -> list[PredictionRecord]:
@@ -989,6 +1101,109 @@ class PostgresStore:
             )
             for idx, r in enumerate(rows)
         ]
+
+    async def get_all_time_leaderboard(self) -> list[LeaderboardEntry]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT p.user_id::text AS user_id,
+                       COALESCE(pr.name, 'Fan') AS user_name,
+                       COALESCE(SUM(p.points), 0)::int AS points,
+                       COUNT(*)::int AS predictions_scored
+                FROM public.predictions p
+                LEFT JOIN public.profiles pr ON pr.id = p.user_id
+                WHERE p.scored = TRUE
+                GROUP BY p.user_id, pr.name
+                ORDER BY points DESC, predictions_scored DESC, user_name ASC
+                """
+            )
+        return [
+            LeaderboardEntry(
+                rank=idx + 1,
+                user_id=str(r["user_id"]),
+                user_name=str(r["user_name"]),
+                points=int(r["points"]),
+                predictions_scored=int(r["predictions_scored"]),
+            )
+            for idx, r in enumerate(rows)
+        ]
+
+    async def record_visit(self, returning: bool = False) -> None:
+        pool = self._require_pool()
+        inc_ret = 1 if returning else 0
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO public.daily_visits (visit_date, return_visits, total_visits)
+                VALUES (CURRENT_DATE, $1, 1)
+                ON CONFLICT (visit_date) DO UPDATE
+                    SET return_visits = public.daily_visits.return_visits + $1,
+                        total_visits = public.daily_visits.total_visits + 1
+                """,
+                inc_ret,
+            )
+
+    async def get_admin_metrics(self) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            pred_row = await conn.fetchrow(
+                """
+                SELECT COUNT(*)::int AS total_predictions,
+                       COUNT(DISTINCT user_id)::int AS unique_predictors
+                FROM public.predictions
+                """
+            )
+            today_row = await conn.fetchrow(
+                """
+                SELECT COALESCE(return_visits, 0)::int AS return_visits_today
+                FROM public.daily_visits
+                WHERE visit_date = CURRENT_DATE
+                """
+            )
+            total_returns = await conn.fetchval(
+                "SELECT COALESCE(SUM(return_visits), 0)::int FROM public.daily_visits"
+            )
+        total_preds = int(pred_row["total_predictions"]) if pred_row else 0
+        unique_fans = int(pred_row["unique_predictors"]) if pred_row else 0
+        ppf = round(total_preds / unique_fans, 2) if unique_fans > 0 else 0.0
+        return {
+            "total_predictions": total_preds,
+            "unique_predictors": unique_fans,
+            "predictions_per_fan": ppf,
+            "return_visits_today": int(today_row["return_visits_today"]) if today_row else 0,
+            "return_visits_total": int(total_returns or 0),
+        }
+
+    async def get_daily_ai_rpd(self, quota_date: str, tier: str) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            val = await conn.fetchval(
+                """
+                SELECT rpd_used
+                FROM public.ai_quota_daily
+                WHERE quota_date = $1::date AND tier = $2
+                """,
+                quota_date,
+                tier,
+            )
+        return int(val or 0)
+
+    async def increment_daily_ai_rpd(self, quota_date: str, tier: str) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            val = await conn.fetchval(
+                """
+                INSERT INTO public.ai_quota_daily (quota_date, tier, rpd_used)
+                VALUES ($1::date, $2, 1)
+                ON CONFLICT (quota_date, tier) DO UPDATE
+                    SET rpd_used = public.ai_quota_daily.rpd_used + 1
+                RETURNING rpd_used
+                """,
+                quota_date,
+                tier,
+            )
+        return int(val or 0)
 
     async def add_chat_message(
         self, match_id: str, user_id: str, user_name: str, text: str

@@ -13,13 +13,13 @@ import {
   VolumeX,
 } from "lucide-react";
 import { ApiError, api } from "@/lib/api";
+import { TextEffect, TextMorph } from "./motion";
 
 interface QaEntry {
   id: string;
   question: string;
   answer: string;
   grounded: boolean;
-  modelTier?: string | null;
 }
 
 interface AskTabProps {
@@ -66,7 +66,6 @@ export function AskTab({ matchId }: AskTabProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Bonus 2: Voice Ask the Match
   const [speechSupported, setSpeechSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [speakAloud, setSpeakAloud] = useState(false);
@@ -113,7 +112,6 @@ export function AskTab({ matchId }: AskTabProps) {
         question: trimmed,
         answer: res.answer,
         grounded: res.grounded,
-        modelTier: res.model_tier,
       };
       setHistory((prev) => [entry, ...prev]);
       setQuestion("");
@@ -181,16 +179,16 @@ export function AskTab({ matchId }: AskTabProps) {
   };
 
   return (
-    <section className="space-y-4 animate-fade-up-3d">
-      <div className="glass-panel rounded-3xl p-4 sm:p-5">
+    <section className="space-y-4">
+      <div className="kb-surface rounded-xl p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-white">
-              <Sparkles className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-              Ask the Match
+            <h2 className="flex items-center gap-2 text-base font-bold text-ink">
+              <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
+              <TextEffect onceKey="ask-heading">Ask the Match</TextEffect>
             </h2>
-            <p className="text-xs text-slate-400">
-              Grounded strictly in live match data — ask by text or voice.
+            <p className="text-xs text-muted">
+              Grounded strictly in recorded match data — ask by text or voice.
             </p>
           </div>
 
@@ -205,8 +203,8 @@ export function AskTab({ matchId }: AskTabProps) {
               aria-pressed={speakAloud}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                 speakAloud
-                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                  : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-600"
+                  ? "border-primary-line bg-primary-tint text-primary"
+                  : "border-line bg-surface text-muted hover:text-ink hover:bg-surface-subtle"
               }`}
             >
               {speakAloud ? (
@@ -214,7 +212,7 @@ export function AskTab({ matchId }: AskTabProps) {
               ) : (
                 <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>{speakAloud ? "Read Aloud On" : "Read Aloud"}</span>
+              <TextMorph>{speakAloud ? "Read Aloud On" : "Read Aloud"}</TextMorph>
             </button>
           )}
         </div>
@@ -227,14 +225,14 @@ export function AskTab({ matchId }: AskTabProps) {
               type="button"
               disabled={loading}
               onClick={() => void askQuestion(prompt)}
-              className="rounded-full border border-slate-700/80 bg-slate-950 px-3 py-1 text-[11px] font-medium text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-50"
+              className="rounded-full border border-line bg-surface-subtle px-3 py-1 text-[11px] font-medium text-ink transition hover:border-primary-line hover:text-primary disabled:opacity-50"
             >
               {prompt}
             </button>
           ))}
         </div>
 
-        {/* Input form with Bonus 2 Mic button */}
+        {/* Input form */}
         <form onSubmit={handleSubmit} className="mt-4 flex items-center gap-2">
           <label htmlFor="ask-input" className="sr-only">
             Ask a question about the match
@@ -249,7 +247,7 @@ export function AskTab({ matchId }: AskTabProps) {
                 ? "Listening... speak your question"
                 : "Ask about score, batters, overs, or wickets..."
             }
-            className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+            className="flex-1 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-primary"
           />
 
           <button
@@ -264,12 +262,12 @@ export function AskTab({ matchId }: AskTabProps) {
                   : "Ask with your voice"
                 : "Voice input unsupported in this browser"
             }
-            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition focus:outline-none focus:ring-2 focus:ring-emerald-400/60 ${
+            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border transition ${
               listening
-                ? "border-rose-400 bg-rose-500/20 text-rose-300 animate-pulse"
+                ? "border-wicket bg-wicket-tint text-wicket"
                 : speechSupported
-                ? "border-slate-700 bg-slate-950 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                : "border-slate-800 bg-slate-950 text-slate-600 cursor-not-allowed"
+                ? "border-line bg-surface text-ink hover:border-primary-line hover:text-primary"
+                : "border-line bg-surface-subtle text-muted cursor-not-allowed"
             }`}
           >
             {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
@@ -279,7 +277,7 @@ export function AskTab({ matchId }: AskTabProps) {
             type="submit"
             disabled={loading || !question.trim()}
             aria-label="Ask question"
-            className="accent-btn inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-white/40"
+            className="kb-btn-primary inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg disabled:opacity-50"
           >
             {loading ? (
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -290,17 +288,17 @@ export function AskTab({ matchId }: AskTabProps) {
         </form>
 
         {!speechSupported && (
-          <p className="mt-2 text-[11px] text-slate-500">
-            Voice input uses the Web Speech API (available in Chrome/Edge/Safari).
+          <p className="mt-2 text-[11px] text-muted">
+            Voice input uses the Web Speech API (available in Chrome, Edge, and Safari).
           </p>
         )}
 
         {error && (
           <div
             role="alert"
-            className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+            className="mt-3 flex items-start gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-3 py-2 text-xs text-wicket"
           >
-            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
@@ -308,13 +306,17 @@ export function AskTab({ matchId }: AskTabProps) {
 
       {/* Q&A Answers */}
       {history.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-700/80 bg-slate-900/50 px-6 py-10 text-center">
-          <Sparkles className="h-7 w-7 text-slate-500" aria-hidden="true" />
-          <p className="mt-2 text-sm font-semibold text-slate-200">
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line bg-surface px-6 py-10 text-center">
+          <Sparkles className="h-7 w-7 text-muted" aria-hidden="true" />
+          <TextEffect
+            as="p"
+            onceKey="ask-empty-title"
+            className="mt-2 text-sm font-semibold text-ink"
+          >
             Ask anything about the live game
-          </p>
-          <p className="mt-1 text-xs text-slate-400">
-            Answers are grounded in verified ball-by-ball records with zero hallucinated stats.
+          </TextEffect>
+          <p className="mt-1 text-xs text-muted">
+            Answers are grounded strictly in verified ball-by-ball records.
           </p>
         </div>
       ) : (
@@ -322,30 +324,25 @@ export function AskTab({ matchId }: AskTabProps) {
           {history.map((item) => (
             <article
               key={item.id}
-              className="glass-panel animate-fade-up-3d rounded-2xl p-4"
+              className="kb-surface rounded-xl p-4"
             >
-              <p className="text-xs font-semibold text-sky-300">
+              <p className="text-xs font-semibold text-four">
                 Q: {item.question}
               </p>
-              <p className="mt-2 text-sm leading-relaxed text-slate-100">
+              <p className="mt-2 text-sm leading-relaxed text-ink">
                 {item.answer}
               </p>
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
                     item.grounded
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                      : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      ? "border-primary-line bg-primary-tint text-primary"
+                      : "border-six-line bg-six-tint text-six"
                   }`}
                 >
                   <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                   {item.grounded ? "Grounded in Match Data" : "Limited Context"}
                 </span>
-                {item.modelTier && (
-                  <span className="rounded-full border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] font-medium text-slate-400">
-                    {item.modelTier}
-                  </span>
-                )}
               </div>
             </article>
           ))}

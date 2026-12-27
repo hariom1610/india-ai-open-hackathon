@@ -90,6 +90,13 @@ class AuthService:
             )
             # Re-fetch profile from DB to guarantee authoritative role
             db_profile = await self._store.get_profile_by_id(user_id)
+            if not token:
+                return AuthResponse(
+                    token="",
+                    user=db_profile or profile,
+                    email_confirmation_required=True,
+                    message="Please check your email to confirm your account before signing in.",
+                )
             return AuthResponse(token=token, user=db_profile or profile)
 
         # Local / Memory mode

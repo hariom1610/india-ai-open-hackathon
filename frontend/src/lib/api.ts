@@ -4,13 +4,16 @@ import type {
   AuthResponse,
   BallsResponse,
   ChatCreateRequest,
+  ChatHistoryResponse,
   ChatMessage,
+  InningsSummariesResponse,
   LeaderboardResponse,
   LoginRequest,
   MatchesResponse,
   PredictionCreateRequest,
   PredictionRecord,
   QuotaHealthResponse,
+  Scoreboard,
   SignupRequest,
   SimulateResponse,
   UserProfile,
@@ -144,6 +147,12 @@ async function request<T>(
   });
 
   if (!res.ok) {
+    if (res.status === 401 && (requiresAuth || Boolean(token))) {
+      clearStoredAuth();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("krikbuzz:auth-expired"));
+      }
+    }
     throw await parseErrorResponse(res);
   }
 
@@ -176,10 +185,39 @@ export const api = {
     );
   },
 
+  getScoreboard(matchId: string): Promise<Scoreboard> {
+    return request<Scoreboard>(
+      `/api/matches/${encodeURIComponent(matchId)}/scoreboard`
+    );
+  },
+
+  getChatMessages(matchId: string, limit = 50): Promise<ChatHistoryResponse> {
+    return request<ChatHistoryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/chat?limit=${encodeURIComponent(String(limit))}`
+    );
+  },
+
+  getSummaries(matchId: string): Promise<InningsSummariesResponse> {
+    return request<InningsSummariesResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/summaries`
+    );
+  },
+
   getLeaderboard(matchId: string): Promise<LeaderboardResponse> {
     return request<LeaderboardResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/leaderboard`
     );
+  },
+
+  getAllTimeLeaderboard(): Promise<LeaderboardResponse> {
+    return request<LeaderboardResponse>("/api/leaderboard");
+  },
+
+  recordVisit(returning: boolean): Promise<{ status: string }> {
+    return request<{ status: string }>("/api/metrics/visit", {
+      method: "POST",
+      body: JSON.stringify({ returning }),
+    });
   },
 
   createPrediction(
@@ -239,6 +277,6 @@ export const api = {
   },
 
   getQuotaHealth(): Promise<QuotaHealthResponse> {
-    return request<QuotaHealthResponse>("/api/health/quota");
+    return request<QuotaHealthResponse>("/api/health/quota", {}, true);
   },
 };

@@ -88,6 +88,8 @@ class AuthResponse(BaseModel):
 
     token: str
     user: UserProfile
+    email_confirmation_required: bool = False
+    message: str | None = None
 
 
 # -----------------------------------------------------------------------------
@@ -175,6 +177,10 @@ class Scoreboard(BaseModel):
     target: int | None = None
     required_run_rate: float | None = None
     status: MatchStatus = "live"
+    result: str | None = None
+    predictions_open: bool = True
+    open_prediction_innings: InningsNumber | None = 1
+    open_prediction_over: int | None = 0
     last_seq: int = Field(ge=0, default=0)
     batters: list[BatterStats] = Field(default_factory=list)
     bowler: BowlerStats | None = None
@@ -208,10 +214,11 @@ class LeaderboardEntry(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     rank: int = Field(ge=1)
-    user_id: str
+    user_id: str | None = None
     user_name: str
     points: int = Field(ge=0)
     predictions_scored: int = Field(ge=0, default=0)
+    is_self: bool = False
 
 
 class LeaderboardResponse(BaseModel):
@@ -240,6 +247,29 @@ class ChatMessage(BaseModel):
     created_at: str
 
 
+class ChatHistoryResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    match_id: str
+    messages: list[ChatMessage]
+
+
+class InningsSummaryRecord(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    match_id: str
+    innings: InningsNumber
+    highlights: dict[str, Any] | list[str]
+    created_at: str | None = None
+
+
+class InningsSummariesResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    match_id: str
+    summaries: list[InningsSummaryRecord]
+
+
 # -----------------------------------------------------------------------------
 # Grounded AI Q&A ("Ask")
 # -----------------------------------------------------------------------------
@@ -266,6 +296,20 @@ class SimulateResponse(BaseModel):
     status: Literal["started", "running", "stopped", "ok"]
     match_id: str
     message: str | None = None
+
+
+class VisitMetricRequest(BaseModel):
+    returning: bool = False
+
+
+class AdminMetricsResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    total_predictions: int = Field(ge=0, default=0)
+    unique_predictors: int = Field(ge=0, default=0)
+    predictions_per_fan: float = Field(ge=0.0, default=0.0)
+    return_visits_today: int = Field(ge=0, default=0)
+    return_visits_total: int = Field(ge=0, default=0)
 
 
 # -----------------------------------------------------------------------------
@@ -342,6 +386,15 @@ class WsScoreboardEvent(BaseModel):
     scoreboard: Scoreboard
 
 
+class WsMatchSwitchEvent(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["match_switch"] = "match_switch"
+    match_id: str
+    new_match_id: str
+    reason: str | None = None
+
+
 class WsErrorEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -358,6 +411,7 @@ WsEvent = Annotated[
         WsInningsSummaryEvent,
         WsChatMessageEvent,
         WsScoreboardEvent,
+        WsMatchSwitchEvent,
         WsErrorEvent,
     ],
     Field(discriminator="type"),

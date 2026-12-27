@@ -1,5 +1,5 @@
 /* Krikbuzz Live Service Worker — App Shell Cache + Offline Fallback + Wicket Alerts */
-const CACHE_NAME = "krikbuzz-live-v1";
+const CACHE_NAME = "krikbuzz-live-v2";
 const APP_SHELL = ["/", "/manifest.json", "/icons/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -55,7 +55,7 @@ self.addEventListener("fetch", (event) => {
               (res) =>
                 res ||
                 new Response(
-                  "<!doctype html><html lang='en'><head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/><title>Krikbuzz Live (Offline)</title><style>body{background:#020617;color:#f8fafc;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1.5rem;text-align:center}.card{max-width:420px;border:1px solid #1e293b;background:#0f172a;padding:2rem;border-radius:1rem}</style></head><body><div class='card'><h1>Offline — Krikbuzz Live</h1><p>Reconnect to resume live ball-by-ball updates.</p></div></body></html>",
+                  "<!doctype html><html lang='en'><head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/><title>Krikbuzz Live (Offline)</title><style>body{background:#F7F5EF;color:#1F2A22;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1.5rem;text-align:center}.card{max-width:420px;border:1px solid #DDD8CC;background:#FFFFFF;padding:2rem;border-radius:1rem}h1{font-size:1.25rem;margin:0 0 .5rem;color:#2F6B45}p{font-size:.9rem;color:#5C665E;margin:0}</style></head><body><div class='card'><h1>Offline — Krikbuzz Live</h1><p>Reconnect to resume live ball-by-ball updates. Your last cached score will load automatically.</p></div></body></html>",
                   { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
                 )
             )

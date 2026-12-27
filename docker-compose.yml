@@ -22,8 +22,11 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       STORAGE_MODE: ${STORAGE_MODE:-auto}
+      REQUIRE_SHARED_STORE: ${REQUIRE_SHARED_STORE:-true}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:3000,http://localhost}
       SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
+      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-false}
     depends_on:
       redis:
         condition: service_healthy
@@ -46,8 +49,11 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       STORAGE_MODE: ${STORAGE_MODE:-auto}
+      REQUIRE_SHARED_STORE: ${REQUIRE_SHARED_STORE:-true}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:3000,http://localhost}
       SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
+      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-false}
     depends_on:
       redis:
         condition: service_healthy

@@ -94,9 +94,11 @@ class LLMRateLimiter:
         mid_model: str = "gemini-3.5-flash-lite",
         big_model: str = "helium",
         redis_client: Any | None = None,
+        store: Any | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._redis = redis_client
+        self._store = store
         self._clock = clock or time.time
         self._lock = asyncio.Lock()
 
@@ -168,6 +170,16 @@ class LLMRateLimiter:
         now_ms = int(now_ts * 1000)
         req_id = f"{now_ms}-{uuid.uuid4().hex[:8]}"
 
+        day = self._utc_day_key(now_ts)
+        # Check durable Postgres daily limit if store is attached
+        if self._store is not None:
+            try:
+                durable_rpd = await self._store.get_daily_ai_rpd(day, tier)
+                if durable_rpd >= cfg.rpd_limit:
+                    return None
+            except Exception as exc:
+                logger.warning("Durable RPD check error for %s: %s", tier, exc)
+
         if self._redis is not None:
             try:
                 rpm_k, tpm_k, rpd_k = self._redis_keys(tier, now_ts)
@@ -186,11 +198,17 @@ class LLMRateLimiter:
                     req_id,
                     172_800,  # 48h TTL for UTC daily counter
                 )
-                return req_id if int(res or 0) == 1 else None
+                if int(res or 0) == 1:
+                    if self._store is not None:
+                        try:
+                            await self._store.increment_daily_ai_rpd(day, tier)
+                        except Exception as exc:
+                            logger.warning("Durable RPD increment error for %s: %s", tier, exc)
+                    return req_id
+                return None
             except Exception as exc:
                 logger.warning("Redis LLM limiter error (%s); using memory fallback.", exc)
 
-        day = self._utc_day_key(now_ts)
         async with self._lock:
             self._prune_mem(tier, now_ts)
             rpm_used = len(self._mem_rpm[tier])
@@ -207,7 +225,12 @@ class LLMRateLimiter:
             self._mem_rpm[tier].append((now_ts, req_id))
             self._mem_tpm[tier].append((now_ts, est, req_id))
             self._mem_rpd[(tier, day)] = rpd_used + 1
-            return req_id
+        if self._store is not None:
+            try:
+                await self._store.increment_daily_ai_rpd(day, tier)
+            except Exception as exc:
+                logger.warning("Durable RPD increment error for %s: %s", tier, exc)
+        return req_id
 
     async def reconcile_tokens(
         self,

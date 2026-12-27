@@ -87,7 +87,15 @@ def test_health_and_security_headers(app_ctx):
 
 def test_health_quota_returns_three_tiers(app_ctx):
     async def scenario(_app, client: httpx.AsyncClient):
-        resp = await client.get("/api/health/quota")
+        admin = await client.post(
+            "/api/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": TEST_ADMIN_PASSWORD},
+        )
+        assert admin.status_code == 200
+        resp = await client.get(
+            "/api/health/quota",
+            headers=_auth_header(admin.json()["token"]),
+        )
         assert resp.status_code == 200
         data = resp.json()
         assert "tiers" in data
@@ -577,7 +585,7 @@ def test_innings_summary_fallback_three_grounded_bullets():
     stats = compute_match_stats(match, balls, innings=1)
     summary = deterministic_innings_summary(1, stats)
 
-    assert summary["model_tier"] == "deterministic"
+    assert "model_tier" not in summary
     assert summary["score"] == "10/1"
     assert summary["overs"] == "0.3"
     assert len(summary["bullets"]) == 3

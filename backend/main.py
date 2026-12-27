@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
+import uuid
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -17,12 +19,13 @@ from fastapi.responses import JSONResponse
 from backend.ai_service import AIService
 from backend.auth import AuthService, get_current_user, require_admin
 from backend.config import Settings, get_settings
-from backend.cricket import compute_match_stats, compute_scoreboard
+from backend.cricket import MAX_OVERS_PER_INNINGS, compute_match_stats, compute_scoreboard
 from backend.llm_limiter import LLMRateLimiter
 from backend.redis_hub import RedisHub
 from backend.simulator import BallSimulator
 from backend.store import DuplicatePredictionError, StoreProtocol, create_store
 from shared.contracts import (
+    AdminMetricsResponse,
     AskRequest,
     AskResponse,
     AuthResponse,
@@ -30,6 +33,7 @@ from shared.contracts import (
     ChatCreateRequest,
     ChatMessage,
     HealthResponse,
+    LeaderboardEntry,
     LeaderboardResponse,
     LoginRequest,
     MatchesResponse,
@@ -40,6 +44,7 @@ from shared.contracts import (
     SignupRequest,
     SimulateResponse,
     UserProfile,
+    VisitMetricRequest,
     WsBallEvent,
     WsChatMessageEvent,
     WsErrorEvent,
@@ -55,21 +60,82 @@ _MATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _MAX_SINCE_SEQ = 10_000_000
 
 
+def _is_trusted_proxy(peer_host: str, trusted_proxies: set[str]) -> bool:
+    if not peer_host or not trusted_proxies:
+        return False
+    if peer_host in trusted_proxies:
+        return True
+    try:
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        try:
+            if "/" in entry:
+                if peer_ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif peer_ip == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def resolve_client_ip(
+    peer_host: str,
+    headers: Mapping[str, str],
+    trusted_proxies: set[str],
+) -> str:
+    """Extract real client IP from proxy headers only when peer is a trusted gateway."""
+    if not _is_trusted_proxy(peer_host, trusted_proxies):
+        return peer_host or "unknown"
+
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    x_real_ip = lower_headers.get("x-real-ip", "").strip()
+    if x_real_ip:
+        return x_real_ip
+
+    xff = lower_headers.get("x-forwarded-for", "").strip()
+    if xff:
+        # Walk from right to left and return the first untrusted hop
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop, trusted_proxies):
+                return hop
+        return hops[0]
+
+    return peer_host or "unknown"
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings = settings_override or get_settings()
+        if settings.require_shared_store and (
+            settings.should_use_memory_store or not settings.is_postgres_configured
+        ):
+            raise RuntimeError(
+                "Multi-server mode (REQUIRE_SHARED_STORE=true) requires a configured Postgres DATABASE_URL; "
+                "memory mode is single-server only."
+            )
+
         store: StoreProtocol = create_store(settings)
         await store.init()
 
         hub = RedisHub(settings.redis_url)
         await hub.init()
+        if settings.require_shared_store and not hub.is_redis_connected:
+            await store.close()
+            raise RuntimeError(
+                "Multi-server mode (REQUIRE_SHARED_STORE=true) requires a reachable Redis server (REDIS_URL)."
+            )
 
         limiter = LLMRateLimiter(
             small_model=settings.small_model_name,
             mid_model=settings.mid_model_name,
             big_model=settings.big_model_name,
             redis_client=hub.redis_client,
+            store=store,
         )
         ai_service = AIService(settings=settings, limiter=limiter)
         auth_service = AuthService(settings=settings, store=store)
@@ -87,6 +153,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.ai_service = ai_service
         app.state.auth_service = auth_service
         app.state.simulator = simulator
+
+        await simulator.recover_unscored_predictions("demo")
 
         if settings.simulator_auto_start:
             await simulator.start("demo")
@@ -147,7 +215,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return HealthResponse(status="ok")
 
     @app.get("/api/health/quota", response_model=QuotaHealthResponse)
-    async def health_quota(request: Request) -> QuotaHealthResponse:
+    async def health_quota(
+        request: Request,
+        _admin: UserProfile = Depends(require_admin),
+    ) -> QuotaHealthResponse:
         limiter: LLMRateLimiter = request.app.state.limiter
         return await limiter.get_quota_snapshot()
 
@@ -204,7 +275,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
         summaries = await store.get_innings_summaries(match_id)
-        return {"match_id": match_id, "summaries": summaries}
+        sanitized = []
+        for s in summaries:
+            hl = s.get("highlights")
+            if isinstance(hl, dict):
+                hl = {k: v for k, v in hl.items() if k != "model_tier"}
+            sanitized.append({**s, "highlights": hl})
+        return {"match_id": match_id, "summaries": sanitized}
 
     # ------------------------------------------------------------------
     # Predictions & Leaderboard
@@ -225,6 +302,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+        if match.status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prediction locked: match has already completed.",
+            )
+        if payload.over >= MAX_OVERS_PER_INNINGS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Over must be between 0 and {MAX_OVERS_PER_INNINGS - 1}.",
+            )
 
         balls = await store.get_all_balls(match_id)
         # Lock predictions once any ball in that (innings, over_num) has been bowled
@@ -272,14 +359,85 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         preds = await store.get_user_predictions(match_id, user.id)
         return {"match_id": match_id, "predictions": preds}
 
-    @app.get("/api/matches/{match_id}/leaderboard", response_model=LeaderboardResponse)
+    async def _sanitize_public_leaderboard(
+        entries: list[LeaderboardEntry], request: Request
+    ) -> list[LeaderboardEntry]:
+        current_user_id: str | None = None
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            try:
+                u = await request.app.state.auth_service.verify_token(auth_header[7:].strip())
+                current_user_id = u.id
+            except HTTPException:
+                pass
+        return [
+            LeaderboardEntry(
+                rank=e.rank,
+                user_id=None,
+                user_name=e.user_name,
+                points=e.points,
+                predictions_scored=e.predictions_scored,
+                is_self=bool(current_user_id and e.user_id == current_user_id),
+            )
+            for e in entries
+        ]
+
+    @app.get("/api/leaderboard", response_model=LeaderboardResponse, response_model_exclude_none=True)
+    async def get_all_time_leaderboard(request: Request) -> LeaderboardResponse:
+        store: StoreProtocol = request.app.state.store
+        entries = await store.get_all_time_leaderboard()
+        sanitized = await _sanitize_public_leaderboard(entries, request)
+        return LeaderboardResponse(match_id="all", leaderboard=sanitized)
+
+    @app.get("/api/matches/{match_id}/leaderboard", response_model=LeaderboardResponse, response_model_exclude_none=True)
     async def get_leaderboard(match_id: str, request: Request) -> LeaderboardResponse:
         store: StoreProtocol = request.app.state.store
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
         entries = await store.get_leaderboard(match_id)
-        return LeaderboardResponse(match_id=match_id, leaderboard=entries)
+        sanitized = await _sanitize_public_leaderboard(entries, request)
+        return LeaderboardResponse(match_id=match_id, leaderboard=sanitized)
+
+    # ------------------------------------------------------------------
+    # Privacy-minimal Metrics (stored in Postgres, rate-limited)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/metrics/visit")
+    async def record_visit_metric(
+        payload: VisitMetricRequest,
+        request: Request,
+    ) -> dict[str, str]:
+        store: StoreProtocol = request.app.state.store
+        hub: RedisHub = request.app.state.hub
+        settings: Settings = request.app.state.settings
+        client_ip = resolve_client_ip(
+            peer_host=request.client.host if request.client else "unknown",
+            headers=request.headers,
+            trusted_proxies=settings.trusted_proxies_set,
+        )
+        allowed, _, retry_ms = await hub.check_rate_limit(
+            key=f"rl:visit:{client_ip}",
+            max_requests=10,
+            window_seconds=60,
+        )
+        if not allowed:
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Too many visit metric updates."},
+                headers={"Retry-After": str(max(1, (retry_ms + 999) // 1000))},
+            )
+        await store.record_visit(returning=bool(payload.returning))
+        return {"status": "ok"}
+
+    @app.get("/api/admin/metrics", response_model=AdminMetricsResponse)
+    async def get_admin_metrics(
+        request: Request,
+        _admin: UserProfile = Depends(require_admin),
+    ) -> AdminMetricsResponse:
+        store: StoreProtocol = request.app.state.store
+        data = await store.get_admin_metrics()
+        return AdminMetricsResponse(**data)
 
     # ------------------------------------------------------------------
     # Fan Chat (Rate Limit 5/10s -> 429, Moderation -> 422)
@@ -342,11 +500,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after_sec)},
             )
 
-        # Pre-filter + Tier 1 LLM moderation
+        # Pre-filter + Tier 1/2 LLM moderation
         is_safe, reason = await ai_service.moderate_chat(text)
         if not is_safe:
+            if reason and "temporarily unavailable" in reason.lower():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=reason,
+                )
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=reason or "Message blocked by moderation policy.",
             )
 
@@ -372,21 +535,55 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     # Grounded AI Q&A ("Ask the Match")
     # ------------------------------------------------------------------
 
-    @app.post("/api/matches/{match_id}/ask", response_model=AskResponse)
+    @app.post("/api/matches/{match_id}/ask", response_model=AskResponse, response_model_exclude_none=True)
     async def ask_match(
         match_id: str,
         payload: AskRequest,
         request: Request,
     ) -> AskResponse:
         store: StoreProtocol = request.app.state.store
+        hub: RedisHub = request.app.state.hub
         ai_service: AIService = request.app.state.ai_service
+        auth_service: AuthService = request.app.state.auth_service
+        settings: Settings = request.app.state.settings
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
 
+        # Rate-limit per authenticated user ID when available, else trusted client IP
+        rl_subject = resolve_client_ip(
+            peer_host=request.client.host if request.client else "unknown",
+            headers=request.headers,
+            trusted_proxies=settings.trusted_proxies_set,
+        )
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            try:
+                user = await auth_service.verify_token(auth_header[7:].strip())
+                rl_subject = f"user:{user.id}"
+            except HTTPException:
+                pass
+
+        rl_key = f"rl:ask:{match_id}:{rl_subject}"
+        allowed, _, retry_ms = await hub.check_rate_limit(
+            key=rl_key,
+            max_requests=settings.ask_rate_limit_count,
+            window_seconds=settings.ask_rate_limit_window_seconds,
+        )
+        if not allowed:
+            retry_after_sec = max(1, (retry_ms + 999) // 1000)
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={
+                    "detail": f"Rate limit exceeded: max {settings.ask_rate_limit_count} questions per {settings.ask_rate_limit_window_seconds}s."
+                },
+                headers={"Retry-After": str(retry_after_sec)},
+            )
+
         balls = await store.get_all_balls(match_id)
         stats = compute_match_stats(match, balls)
-        return await ai_service.ask_match(payload.question.strip(), stats)
+        res = await ai_service.ask_match(payload.question.strip(), stats)
+        return AskResponse(answer=res.answer, grounded=res.grounded, model_tier=None)
 
     # ------------------------------------------------------------------
     # Admin Simulation Control
@@ -432,7 +629,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
 
         if action == "status":
-            running = simulator.is_running(match_id)
+            running = await simulator.is_running_shared(match_id)
             return SimulateResponse(
                 status="running" if running else "stopped",
                 match_id=match_id,
@@ -503,7 +700,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             await websocket.close(code=1008)
             return
 
-        client_ip = websocket.client.host if websocket.client else "unknown"
+        peer_host = websocket.client.host if websocket.client else "unknown"
+        client_ip = resolve_client_ip(
+            peer_host=peer_host,
+            headers=websocket.headers,
+            trusted_proxies=settings.trusted_proxies_set,
+        )
         if ws_conns_by_ip[client_ip] >= settings.ws_max_connections_per_ip:
             err = WsErrorEvent(code="too_many_connections", message="Too many concurrent WebSocket connections.")
             await websocket.send_json(err.model_dump())
@@ -518,6 +720,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             return
 
         ws_conns_by_ip[client_ip] += 1
+        viewer_conn_id = f"ws-{uuid.uuid4().hex[:12]}"
+        await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=60)
         last_sent_seq = since_seq
 
         try:
@@ -554,9 +758,46 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     await websocket.send_json(ev.model_dump())
                     last_sent_seq = max(last_sent_seq, ball.seq)
 
+                async def _send_ball_from_record(ball: Any, running_balls: list[Any]) -> None:
+                    nonlocal last_sent_seq
+                    sb = compute_scoreboard(match, running_balls)
+                    ev = WsBallEvent(
+                        type="ball",
+                        match_id=match_id,
+                        seq=ball.seq,
+                        innings=ball.innings,
+                        over_num=ball.over_num,
+                        ball_in_over=ball.ball_in_over,
+                        is_legal=ball.is_legal,
+                        runs=ball.runs,
+                        extras=ball.extras,
+                        extra_type=ball.extra_type,
+                        is_wicket=ball.is_wicket,
+                        wicket_type=ball.wicket_type,
+                        batter=ball.batter,
+                        bowler=ball.bowler,
+                        commentary=ball.commentary,
+                        created_at=ball.created_at,
+                        scoreboard=sb,
+                    )
+                    await websocket.send_json(ev.model_dump())
+                    last_sent_seq = max(last_sent_seq, ball.seq)
+
+                async def _resync_from_store() -> None:
+                    current_balls = await store.get_all_balls(match_id)
+                    prefix = [b for b in current_balls if b.seq <= last_sent_seq]
+                    missing = [b for b in current_balls if b.seq > last_sent_seq]
+                    running = list(prefix)
+                    for ball in missing:
+                        running.append(ball)
+                        await _send_ball_from_record(ball, running)
+
                 # Step 4: Drain buffered events with strict ball seq dedup
                 while not queue.empty():
                     event = queue.get_nowait()
+                    if event.get("type") == "_resync":
+                        await _resync_from_store()
+                        continue
                     if event.get("type") == "ball":
                         ev_seq = int(event.get("seq", 0))
                         if ev_seq <= last_sent_seq:
@@ -581,6 +822,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     nonlocal last_sent_seq
                     while True:
                         event = await queue.get()
+                        if event.get("type") == "_resync":
+                            await _resync_from_store()
+                            continue
                         if event.get("type") == "ball":
                             ev_seq = int(event.get("seq", 0))
                             if ev_seq <= last_sent_seq:
@@ -615,6 +859,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
         finally:
+            await hub.remove_viewer(match_id, viewer_conn_id)
             if ws_conns_by_ip[client_ip] <= 1:
                 ws_conns_by_ip.pop(client_ip, None)
             else:

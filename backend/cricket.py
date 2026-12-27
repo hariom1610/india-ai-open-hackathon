@@ -164,6 +164,8 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
 
     target: int | None = None
     required_run_rate: float | None = None
+    status = match.status
+    result: str | None = None
     if current_innings == 2 and innings_1_balls:
         inn1_runs, _, _ = _compute_innings_totals(innings_1_balls)
         target = inn1_runs + 1
@@ -173,6 +175,21 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
             required_run_rate = round(runs_needed / (remaining_balls / 6.0), 2)
         else:
             required_run_rate = 0.0
+
+        # Determine match completion and result
+        if runs >= target:
+            status = "completed"
+            wkts_left = max(0, MAX_WICKETS_PER_INNINGS - wickets)
+            unit = "wicket" if wkts_left == 1 else "wickets"
+            result = f"{batting_team} won by {wkts_left} {unit}"
+        elif wickets >= MAX_WICKETS_PER_INNINGS or legal_balls >= MAX_OVERS_PER_INNINGS * 6:
+            status = "completed"
+            if runs == inn1_runs:
+                result = "Match tied"
+            else:
+                margin = inn1_runs - runs
+                unit = "run" if margin == 1 else "runs"
+                result = f"{bowling_team} won by {margin} {unit}"
 
     # Batter stats (order of appearance, keep active batters first)
     batter_map: dict[str, BatterStats] = {}
@@ -223,6 +240,35 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
 
     last_seq = max((b.seq for b in balls), default=0)
 
+    # Server-authoritative prediction open/lock state:
+    # Locks on the FIRST delivery of an over (including wide/no-ball).
+    # Closes after the last over (MAX_OVERS_PER_INNINGS - 1) of an innings has started.
+    predictions_open = True
+    open_prediction_innings: InningsNumber | None = current_innings
+    open_prediction_over: int | None = 0
+
+    if status == "completed":
+        predictions_open = False
+        open_prediction_innings = None
+        open_prediction_over = None
+    elif not active_balls:
+        open_prediction_innings = current_innings
+        open_prediction_over = 0
+    else:
+        max_over_started = max(b.over_num for b in active_balls)
+        next_over = max_over_started + 1
+        if next_over < MAX_OVERS_PER_INNINGS:
+            open_prediction_innings = current_innings
+            open_prediction_over = next_over
+        elif current_innings == 1:
+            # No more overs in innings 1 -> open innings 2 over 0
+            open_prediction_innings = 2
+            open_prediction_over = 0
+        else:
+            predictions_open = False
+            open_prediction_innings = None
+            open_prediction_over = None
+
     return Scoreboard(
         match_id=match.id,
         team_a=match.team_a,
@@ -237,7 +283,11 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
         run_rate=run_rate,
         target=target,
         required_run_rate=required_run_rate,
-        status=match.status,
+        status=status,
+        result=result,
+        predictions_open=predictions_open,
+        open_prediction_innings=open_prediction_innings,
+        open_prediction_over=open_prediction_over,
         last_seq=last_seq,
         batters=batters,
         bowler=bowler_stats,
@@ -351,6 +401,8 @@ def compute_match_stats(
         "boundaries": fours + sixes,
         "extras": extras_breakdown,
         "last_six_balls": last_six_balls,
+        "current_batters": [b.model_dump() for b in scoreboard.batters],
+        "current_bowler": scoreboard.bowler.model_dump() if scoreboard.bowler else None,
         "top_batters": top_batters,
         "top_bowlers": top_bowlers,
         "over_summary": over_summary,
@@ -396,15 +448,33 @@ class MatchSimCursor:
         last_innings = balls[-1].innings
         cursor.innings = last_innings
         inn_balls = [b for b in balls if b.innings == last_innings]
-        cursor.legal_balls_in_innings = sum(1 for b in inn_balls if b.is_legal)
-        cursor.wickets_in_innings = min(
-            MAX_WICKETS_PER_INNINGS,
-            sum(1 for b in inn_balls if b.is_wicket),
-        )
-        # Reconstruct approximate batter indices from wickets fallen
-        cursor.next_batter_idx = min(10, 2 + cursor.wickets_in_innings)
-        cursor.striker_idx = min(10, cursor.wickets_in_innings)
-        cursor.non_striker_idx = min(10, cursor.striker_idx + 1 if cursor.striker_idx < 10 else 9)
+        cursor.legal_balls_in_innings = 0
+        cursor.wickets_in_innings = 0
+        cursor.striker_idx = 0
+        cursor.non_striker_idx = 1
+        cursor.next_batter_idx = 2
+
+        for b in inn_balls:
+            if b.is_legal:
+                cursor.legal_balls_in_innings += 1
+            if b.is_wicket:
+                cursor.wickets_in_innings = min(
+                    MAX_WICKETS_PER_INNINGS, cursor.wickets_in_innings + 1
+                )
+                if cursor.next_batter_idx < 11:
+                    cursor.striker_idx = cursor.next_batter_idx
+                    cursor.next_batter_idx += 1
+            elif b.runs % 2 == 1:
+                cursor.striker_idx, cursor.non_striker_idx = (
+                    cursor.non_striker_idx,
+                    cursor.striker_idx,
+                )
+
+            if b.is_legal and cursor.legal_balls_in_innings % 6 == 0:
+                cursor.striker_idx, cursor.non_striker_idx = (
+                    cursor.non_striker_idx,
+                    cursor.striker_idx,
+                )
         return cursor
 
     def generate_next(

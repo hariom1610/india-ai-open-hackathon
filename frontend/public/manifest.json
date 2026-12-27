@@ -1,13 +1,13 @@
 {
   "name": "Krikbuzz Live",
   "short_name": "Krikbuzz",
-  "description": "Real-time AI cricket commentary, live scoreboard, over predictions, fan chat, and grounded match Q&A.",
+  "description": "Real-time cricket scoreboard, commentary, over predictions, fan chat, and grounded match Q&A.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#020617",
-  "theme_color": "#020617",
+  "background_color": "#F7F5EF",
+  "theme_color": "#2F6B45",
   "categories": ["sports", "entertainment"],
   "icons": [
     {
