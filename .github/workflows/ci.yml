@@ -45,10 +45,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements-dev.txt
       - name: Check Python/TypeScript contract sync
-        run: pytest tests/test_contract_sync.py -v
+        run: python -m pytest tests/test_contract_sync.py -v
       - name: Run backend unit and reliability tests (no real AI key)
+        env:
+          PYTHONPATH: .
         run: |
-          pytest tests/test_contract.py tests/test_phase1_reliability.py tests/test_phase2_safety_ai_rules.py tests/test_phase4_product.py -v
+          python -m pytest tests/test_contract.py tests/test_phase1_reliability.py tests/test_phase2_safety_ai_rules.py tests/test_phase4_product.py -v
 
   frontend-test-build:
     runs-on: ubuntu-latest
