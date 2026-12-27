@@ -1,96 +1,100 @@
 # Krikbuzz Live
 
-A production-grade, mobile-first real-time cricket match centre built with **FastAPI**, **Redis Pub/Sub**, **Supabase Auth & PostgreSQL**, **3-tier rate-limited Gemini/Gemma AI**, and **Next.js (App Router, TypeScript, Tailwind CSS) PWA**.
+A mobile-first, real-time cricket match centre that keeps fans glued to every ball — even on flaky mobile data. It streams live scores without missing a delivery, runs over-by-over prediction games, moderates fan chat on the fly, and lets you ask questions about the match by typing or speaking — without ever making up a stat.
+
+Built for the **India AI Open Hackathon**.
 
 ---
 
-## Features
+## What It Feels Like to Use
 
-### Mandatory Match Centre (M1–M7 & G1–G2)
-- **Horizontal Scaling (G1):** `docker-compose.yml` running `redis`, two stateless API replicas (`api-1`, `api-2`), `nginx` (`least_conn` load balancing `/api/*` and `/ws` with WebSocket upgrade headers), and the Next.js frontend.
-- **Auth & Roles (M1):** Server-side Supabase JWT verification with mandatory `profiles` table role lookup (never trusting client claims). Signups always force `role = 'fan'`.
-- **Ball Simulator & Exact Scoreboard (M2):** Redis distributed lock ensures only 1 API replica emits balls for `demo` (>= 1 ball every 2.5s, looping 20-over innings). Exact `runs`, `wickets`, legal-only `overs`, and `run_rate`.
-- **Gap-Free Realtime Fan-Out & Replay (M3):** Subscribe → buffer → Postgres replay (`seq > since`) → drain → live dedup stream over `/ws?matchId=<id>&since=<seq>`.
-- **Predictions & Leaderboard (M4):** Over-outcome predictions (`0-5`, `6-10`, `11+`), locked with HTTP `409` once an over starts, auto-scored on over completion (`10` exact, `3` adjacent, `0` opposite).
-- **Fan Chat (M5):** Redis sliding-window rate limit (`5 msgs / 10s` → HTTP `429`), deterministic profanity pre-filter + Tier 1 LLM JSON moderation (HTTP `422`).
-- **Grounded AI (M6 & G2):**
-  - **Non-blocking Commentary (M6a):** Raw `ball` broadcasts immediately; commentary arrives asynchronously via `commentary_update`.
-  - **Zero-Hallucination "Ask the Match" (M6b):** Deterministic Python/SQL stats snapshot passed exclusively to the LLM with delimiter isolation and explicit out-of-scope refusals.
-  - **Innings Summaries (G2):** 3 grounded bullet highlights broadcast on innings end (`innings_summary`).
-- **3-Tier Redis `LLMRateLimiter`:** Atomic RPM/TPM/RPD tracking across `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, and `helium` with graceful deterministic fallbacks (never blocks or crashes).
+Imagine sitting on a train watching a tense T20 chase. Your signal drops for ten seconds. When it comes back, you don't refresh and hope for the best — Krikbuzz Live quietly fills in the exact balls you missed, in order, with zero duplicates. You didn't miss a wicket, and you can even opt in for browser alerts the moment one falls.
 
-### Live Bonus Features
-1. **Offline-Ready PWA Scorecard:** `manifest.json`, icons, and `sw.js` cache the app shell plus the latest scoreboard and last 50 balls in `localStorage`/IndexedDB with an offline banner and automatic catch-up on reconnect.
-2. **Voice "Ask the Match":** Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`) mic input + optional `window.speechSynthesis` read-aloud toggle.
-3. **Wicket Notifications:** Opt-in `"Wicket Alerts"` using the browser `Notification` API + Service Worker notifications whenever `is_wicket: true`.
+- **Live Scoreboard & Ball Feed** — Exact runs, wickets, legal-only overs, and run rate, updated the instant a ball is bowled.
+- **Over Predictions & Leaderboard** — Guess the next over (`0-5`, `6-10`, or `11+` runs). Picks lock automatically once the over starts, and points (`10` exact, `3` close, `0` miss) update when it ends.
+- **Moderated Fan Chat** — Rate-limited and filtered so the crowd stays lively instead of chaotic.
+- **Ask the Match (Text or Voice)** — Ask *"How many sixes so far?"* or *"Who's the best bowler?"* using your keyboard or mic, with optional read-aloud replies. If you ask something outside the match (or try to trick the AI), it politely refuses.
+- **Works Offline (PWA)** — Saves the app shell, current scoreboard, and last 50 balls on your phone so you can still check the score when your connection vanishes.
+- **Instant Wicket Alerts** — Turn on alerts once and get notified whenever a wicket falls.
 
 ---
 
-## Repository Structure
+## How It Works (No Jargon Version)
 
-```text
-.
-├── supabase/
-│   ├── migrations/001_init.sql   # Normalized schema, indexes, triggers & strict RLS
-│   ├── seed.py                   # Idempotent demo match & admin user seeder
-│   └── README.md
-├── shared/
-│   ├── contracts.py              # Locked Pydantic v2 REST & WebSocket contracts
-│   └── contracts.ts              # 1:1 TypeScript mirror
-├── backend/
-│   ├── main.py                   # FastAPI app, REST endpoints & gap-free /ws hub
-│   ├── auth.py                   # JWT verification + DB-backed RBAC
-│   ├── store.py                  # Parameterized asyncpg Postgres + MemoryStore fallback
-│   ├── redis_hub.py              # Redis Pub/Sub, distributed lock & sliding window
-│   ├── cricket.py                # Exact scoreboard/stats engine & simulator cursor
-│   ├── llm_limiter.py            # 3-tier atomic RPM/TPM/RPD Redis LLMRateLimiter
-│   ├── ai_service.py             # Grounded Gemini/Gemma + prompt-injection defenses
-│   ├── simulator.py              # Lock-guarded background Ball Simulator
-│   └── config.py                 # Pydantic Settings aligned with .env.example
-├── frontend/                     # Next.js 15 App Router, TypeScript, Tailwind CSS v4 PWA
-├── nginx/nginx.conf              # Load balancer, WS upgrade, rate limits & CSP headers
-├── tests/
-│   ├── test_contract.py          # 12 automated contract, RBAC, AI & limiter tests
-│   └── load_test_ws.py           # 50-client WS load & reconnect replay harness
-├── docker-compose.yml            # redis, api-1, api-2, nginx, frontend
-├── SECURITY_AUDIT.md             # Agent 4 audit report (PASS: 0 Critical, 0 High)
-├── ARCHITECTURE.md               # System design & 3 judge walkthrough answers
-└── .env.example
+```mermaid
+flowchart LR
+    Fan["Fan on Phone or Laptop<br/>(Scoreboard, Chat, Voice Q&A)"]
+    Gate["Front Door (Nginx)<br/>Balances traffic evenly"]
+    Desk["Match Servers (api-1 & api-2)<br/>Two identical workers"]
+    Radio["Live Broadcast Hub (Redis)<br/>Shares updates & prevents chaos"]
+    Vault["Scorebook & Accounts (Supabase)<br/>Stores every ball & user role"]
+    Analyst["AI Commentary Desk (Gemini)<br/>3-tier budget guard + backups"]
+
+    Fan <-->|"Live updates & taps"| Gate
+    Gate <--> Desk
+    Desk <-->|"Instant alerts"| Radio
+    Desk <-->|"Permanent record"| Vault
+    Desk -.->|"Background commentary"| Analyst
 ```
+
+Think of it like a live TV broadcast:
+- **Nginx** is the usher at the stadium gate, spreading fans evenly across two identical match servers (**api-1** and **api-2**).
+- **Redis** is the intercom connecting them. It also holds a single "microphone" lock so only *one* server runs the ball simulator at a time — no accidental double-bowled deliveries.
+- **Supabase (PostgreSQL + Auth)** is the official scorebook. Every ball gets a permanent sequence number (`1, 2, 3...`), and every user's role (`fan` or `admin`) is checked from the database, never trusted from the browser.
+- **Gemini AI** is the commentary booth — smart, grounded strictly in the real scorebook, and protected by a 3-tier rate limiter. If the AI is busy or hits its daily quota, built-in templates take over seamlessly so the match never stalls.
+
+Want the deeper story (plus plain-English answers to tough technical questions)? Head over to [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ---
 
-## Quick Start
+## Under the Hood
 
-### 1. Configure Environment
-```bash
-cp .env.example .env
-# Populate SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY,
-# SUPABASE_JWT_SECRET, DATABASE_URL, GEMINI_API_KEY, ADMIN_EMAIL, ADMIN_PASSWORD.
-```
+| Piece | What we used | Why it matters |
+|---|---|---|
+| Frontend | Next.js 15 (App Router), TypeScript, Tailwind CSS v4, Service Worker | Fast mobile-first PWA with offline caching, Web Speech API voice input, and wicket notifications |
+| Backend | FastAPI (Python), Pydantic v2, async WebSockets | Clean, fast API with two stateless replicas (`api-1`, `api-2`) |
+| Traffic & Real-Time | Nginx (`least_conn`), Redis Pub/Sub & distributed locks | Smooth horizontal scaling, rate limits, and zero-gap live delivery |
+| Database & Auth | Supabase PostgreSQL (RLS on all 6 tables) + Supabase Auth | Verified JWTs, server-side RBAC, normalized schema |
+| AI & Safety | 3-tier `LLMRateLimiter` (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `helium`) | Atomic RPM/TPM/RPD tracking with deterministic fallbacks — never blocks or hallucinates |
 
-Apply `supabase/migrations/001_init.sql` in your Supabase SQL Editor, then seed the `demo` match and `admin` user idempotently:
-```bash
-python supabase/seed.py
-```
+---
 
-### 2. Run Full Stack with Docker Compose (Recommended for Demo)
-```bash
-docker compose up --build
-```
-- **Nginx API/WS Gateway:** `http://localhost:8080`
-- **Frontend PWA:** `http://localhost:3000`
-- **Health Check:** `http://localhost:8080/api/health`
-- **LLM Quota Telemetry:** `http://localhost:8080/api/health/quota`
+## Running It Yourself
 
-### 3. Run Locally (Without Docker / Cloud DB)
-The backend supports a clean `MemoryStore` + in-memory Redis fallback when `DATABASE_URL` / `REDIS_URL` are not configured:
+### Option 1: Full Stack with Docker (Best for Demos)
+
+1. Copy the sample environment file and add your keys:
+   ```bash
+   cp .env.example .env
+   ```
+   Fill in `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`.
+
+2. Run `supabase/migrations/001_init.sql` in your Supabase SQL Editor, then seed the demo match and admin account:
+   ```bash
+   python supabase/seed.py
+   ```
+
+3. Start everything (Redis, 2 API replicas, Nginx, and the Next.js frontend):
+   ```bash
+   docker compose up --build
+   ```
+
+   - **App (PWA):** `http://localhost:3000`
+   - **API & WebSocket Gateway:** `http://localhost:8080`
+   - **Health Check:** `http://localhost:8080/api/health`
+   - **Live AI Quota Dashboard:** `http://localhost:8080/api/health/quota`
+
+### Option 2: Quick Local Run (No Docker or Cloud DB Needed)
+
+If `DATABASE_URL` and `REDIS_URL` aren't set, the backend automatically switches to clean in-memory fallbacks so you can try everything right away:
+
 ```powershell
+# Backend
 python -m venv .venv
 .\.venv\Scripts\pip install -r backend\requirements.txt
 .\.venv\Scripts\uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
-```
-```powershell
+
+# Frontend (in another terminal)
 cd frontend
 npm install
 npm run dev
@@ -98,45 +102,71 @@ npm run dev
 
 ---
 
-## Verification Summary
+## Proof It Works
 
-### Automated Contract & Unit Suite
+We didn't just assume it holds up — we tested it.
+
+### Contract & Safety Tests
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_contract.py -v
 ```
-- **Result:** `12 passed, 0 failed` (covers health, 3-tier quota, RBAC `401`/`403`/`200`, signup role-escalation protection, exact overs/CRR with wides & no-balls, prediction `409` lock & `10`/`3`/`0` scoring, chat `429` & `422`, grounded Ask the Match & prompt-injection refusals, `LLMRateLimiter` RPM/TPM/RPD + deterministic fallbacks, and innings summary fallback).
+**12 passed, 0 failed.** Covers health checks, 3-tier AI quotas, role permissions (`401`/`403`/`200`), signup role-escalation protection, exact overs/run-rate math (including wides and no-balls), prediction locking (`409`) and `10`/`3`/`0` scoring, chat rate limiting (`429`) and moderation (`422`), grounded Q&A with prompt-injection refusals, and deterministic AI fallbacks.
 
-### 50-Client WebSocket Load & Replay Test
+### 50-Fan Load & Reconnect Test
 ```powershell
-# Self-contained local uvicorn TCP mode:
+# Local self-contained run:
 .\.venv\Scripts\python.exe tests\load_test_ws.py
 
 # Against Docker Compose / Nginx:
 .\.venv\Scripts\python.exe tests\load_test_ws.py --url ws://localhost:8080/ws
 ```
-- **Result (50 concurrent clients, 10 force-disconnected for 7.0s):**
-  - Connected: `50/50` in `215.8ms`
-  - Live fan-out spread (1st → 50th client): **avg `25.93ms`, max `58.48ms`** (SLA `< 1,000ms`)
-  - Missed balls: **`0`** | Duplicate balls: **`0`** | Out-of-order `seq`: **`0`**
+With **50 concurrent fans** and **10 deliberately kicked offline for 7 seconds**:
+- Connected: **50 / 50** in **215.8 ms**
+- Live delivery spread (1st fan → 50th fan): **25.9 ms avg, 58.5 ms max** (target was under 1,000 ms)
+- Missed balls: **0** · Duplicate balls: **0** · Out-of-order balls: **0**
 
 ### Security Audit
-See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) — **PASS (0 Critical, 0 High remaining)**. All 11 findings (2 High, 6 Medium, 3 Low) were patched and verified.
+See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) — **PASS (0 Critical, 0 High remaining)**. All 11 findings (2 High, 6 Medium, 3 Low) were fixed and re-checked.
 
 ---
 
-## API Contract Reference
+## Where the Code Lives
 
-| Method & Path | Purpose |
+```text
+.
+├── backend/         # FastAPI server, auth, Redis hub, AI service, ball simulator & quota limiter
+├── frontend/        # Next.js 15 mobile-first PWA (scoreboard, chat, voice Q&A, offline cache)
+├── nginx/           # Load balancer config, WebSocket upgrades, rate limits & security headers
+├── shared/          # Locked REST & WebSocket contracts (Pydantic + 1:1 TypeScript mirror)
+├── supabase/        # Database schema, row-level security policies & idempotent demo seeder
+├── tests/           # Automated contract tests + 50-client WebSocket load & replay harness
+├── ARCHITECTURE.md  # Visual guide to how everything fits together
+└── SECURITY_AUDIT.md
+```
+
+---
+
+## API Cheat Sheet
+
+| Endpoint | What it does |
 |---|---|
-| `GET /api/health` | Liveness probe `{ "status": "ok" }` |
-| `GET /api/health/quota` | Live RPM/TPM/RPD remaining across Tiers 1–3 |
-| `POST /api/auth/signup` | Register fan account (always forces `role: "fan"`) |
-| `POST /api/auth/login` | Authenticate & return Bearer JWT + user |
-| `GET /api/matches` | List matches (always includes `id: "demo"`) |
-| `GET /api/matches/:id/balls?since=<seq>` | Replay every ball with `seq > since` ASC |
-| `WS /ws?matchId=<id>&since=<seq>` | Gap-free live stream + catch-up replay |
-| `POST /api/matches/:id/predictions` | Predict upcoming over (`0-5`, `6-10`, `11+`) |
-| `GET /api/matches/:id/leaderboard` | Match prediction leaderboard |
-| `POST /api/matches/:id/chat` | Fan chat (`429` rate limit, `422` moderation block) |
+| `GET /api/health` | Simple liveness check (`{ "status": "ok" }`) |
+| `GET /api/health/quota` | Live remaining RPM/TPM/RPD across all 3 AI tiers |
+| `POST /api/auth/signup` | Creates a new account (always forced to `role: "fan"`) |
+| `POST /api/auth/login` | Logs in and returns a Bearer JWT + user info |
+| `GET /api/matches` | Lists available matches (always includes `id: "demo"`) |
+| `GET /api/matches/:id/balls?since=<seq>` | Fetches every ball after sequence number `since` |
+| `WS /ws?matchId=<id>&since=<seq>` | Live ball stream with automatic catch-up replay |
+| `POST /api/matches/:id/predictions` | Submits an over prediction (`0-5`, `6-10`, or `11+`) |
+| `GET /api/matches/:id/leaderboard` | Returns current prediction rankings |
+| `POST /api/matches/:id/chat` | Posts a fan chat message (`429` if too fast, `422` if blocked) |
 | `POST /api/matches/:id/ask` | Zero-hallucination AI match Q&A |
-| `POST /api/matches/:id/simulate` | Admin-only manual ball trigger (`401`/`403`) |
+| `POST /api/matches/:id/simulate` | Admin-only manual ball trigger (`401`/`403` for everyone else) |
+
+---
+
+## What We'd Build Next
+
+- Swap in live cricket data feeds (like CricAPI or Opta) alongside the demo simulator.
+- Add multilingual voice commentary and background Web Push (VAPID) notifications.
+- Move to multi-region Kubernetes autoscaling with Prometheus/Grafana dashboards for real tournament traffic.
