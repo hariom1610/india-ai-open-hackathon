@@ -542,12 +542,12 @@ def test_llm_rate_limiter_rpm_tpm_reconcile_rpd_and_fallback():
         now += 120.0
         assert await limiter.try_acquire("tier3", estimated_tokens=50) is None
 
-        # TPM enforcement on Tier 1 (limit = 15_000)
-        rid_big = await limiter.try_acquire("tier1", estimated_tokens=14_500)
+        # TPM enforcement on Tier 1 (limit = 240_000)
+        rid_big = await limiter.try_acquire("tier1", estimated_tokens=239_500)
         assert rid_big is not None
         assert await limiter.try_acquire("tier1", estimated_tokens=600) is None
         # Reconcile down to 1_000 -> next 600-token call succeeds!
-        await limiter.reconcile_tokens("tier1", rid_big, estimated_tokens=14_500, actual_tokens=1_000)
+        await limiter.reconcile_tokens("tier1", rid_big, estimated_tokens=239_500, actual_tokens=1_000)
         assert await limiter.try_acquire("tier1", estimated_tokens=600) is not None
 
         # Graceful deterministic fallback when quotas are exhausted (and no API key)

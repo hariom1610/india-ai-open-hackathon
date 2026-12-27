@@ -17,7 +17,7 @@ A production-grade, mobile-first real-time cricket match centre built with **Fas
   - **Non-blocking Commentary (M6a):** Raw `ball` broadcasts immediately; commentary arrives asynchronously via `commentary_update`.
   - **Zero-Hallucination "Ask the Match" (M6b):** Deterministic Python/SQL stats snapshot passed exclusively to the LLM with delimiter isolation and explicit out-of-scope refusals.
   - **Innings Summaries (G2):** 3 grounded bullet highlights broadcast on innings end (`innings_summary`).
-- **3-Tier Redis `LLMRateLimiter`:** Atomic RPM/TPM/RPD tracking across `gemma-4`, `gemini-3.5-flash-lite`, and `helium` with graceful deterministic fallbacks (never blocks or crashes).
+- **3-Tier Redis `LLMRateLimiter`:** Atomic RPM/TPM/RPD tracking across `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, and `helium` with graceful deterministic fallbacks (never blocks or crashes).
 
 ### Live Bonus Features
 1. **Offline-Ready PWA Scorecard:** `manifest.json`, icons, and `sw.js` cache the app shell plus the latest scoreboard and last 50 balls in `localStorage`/IndexedDB with an offline banner and automatic catch-up on reconnect.

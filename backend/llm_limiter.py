@@ -90,7 +90,7 @@ class LLMRateLimiter:
 
     def __init__(
         self,
-        small_model: str = "gemma-4",
+        small_model: str = "gemini-3.1-flash-lite",
         mid_model: str = "gemini-3.5-flash-lite",
         big_model: str = "helium",
         redis_client: Any | None = None,
@@ -104,9 +104,9 @@ class LLMRateLimiter:
             "tier1": TierConfig(
                 name="tier1",
                 model=small_model,
-                rpm_limit=28,
-                tpm_limit=15_000,
-                rpd_limit=13_000,
+                rpm_limit=13,
+                tpm_limit=240_000,
+                rpd_limit=450,
             ),
             "tier2": TierConfig(
                 name="tier2",

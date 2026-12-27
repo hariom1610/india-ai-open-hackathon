@@ -10,7 +10,7 @@ flowchart LR
     API2["FastAPI Replica 2\n(api-2)"]
     Redis["Redis\n(Pub/Sub, Distributed Lock,\nSliding Window, LLM Quota)"]
     PG["Supabase PostgreSQL + Auth\n(RLS on all 6 tables)"]
-    AI["3-Tier Gemini / Gemma\n(gemma-4 / flash-lite / helium)\n+ Deterministic Fallbacks"]
+    AI["3-Tier Gemini / Gemma\n(gemini-3.1-flash-lite / flash-lite / helium)\n+ Deterministic Fallbacks"]
 
     Client -->|REST / WS| Nginx
     Nginx --> API1
@@ -32,7 +32,7 @@ flowchart LR
 - **3-Tier Atomic `LLMRateLimiter`:**
   | Tier | Model (Default) | RPM | TPM | RPD | Purpose | Fallback |
   |---|---|---:|---:|---:|---|---|
-  | Tier 1 | `gemma-4` | 28 | 15,000 | 13,000 | Ball commentary & chat moderation | Template commentary / lexicon filter |
+  | Tier 1 | `gemini-3.1-flash-lite` | 13 | 240,000 | 450 | Ball commentary & chat moderation | Template commentary / lexicon filter |
   | Tier 2 | `gemini-3.5-flash-lite` | 13 | 250,000 | 500 | "Ask the Match" & Tier 1 overflow | Deterministic SQL/Python stats formatter |
   | Tier 3 | `helium` | 4 | 250,000 | 18 | Innings summaries (G2) | Cascade to Tier 2 → deterministic top-3 highlights |
 
