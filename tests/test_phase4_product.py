@@ -67,29 +67,36 @@ def test_p4_8_zero_viewers_means_zero_ai_calls():
             ai_calls.append("commentary")
             return "AI commentary!"
 
+        async def spy_batch_commentary(balls):
+            ai_calls.append(f"batch:{len(balls)}")
+            return {b.seq: f"AI line {b.seq}" for b in balls}
+
         async def spy_summary(innings, stats):
             ai_calls.append("summary")
             return {"bullets": ["AI summary bullet"]}
 
         ai.generate_commentary = spy_commentary  # type: ignore[method-assign]
+        ai.generate_batch_commentary = spy_batch_commentary  # type: ignore[method-assign]
         ai.generate_innings_summary = spy_summary  # type: ignore[method-assign]
 
         sim = BallSimulator(settings=settings, store=store, hub=hub, ai_service=ai)
 
-        # Zero viewers connected -> emit a SIX (normally triggers AI commentary)
+        # Zero viewers connected -> complete a full over (including 4/6/W) -> 0 AI calls
         assert await hub.get_viewer_count("demo") == 0
-        await sim.emit_single_ball("demo", forced_outcome="6")
+        for outcome in ("6", "4", "W", "0", "1", "2"):
+            await sim.emit_single_ball("demo", forced_outcome=outcome)
         await asyncio.sleep(0.1)
 
         assert len(ai_calls) == 0, f"Expected 0 AI calls with 0 viewers, got {ai_calls}"
 
-        # Now add 1 viewer -> AI commentary SHOULD be called for a SIX
+        # Now add 1 viewer -> full over triggers exactly 1 batched AI call (and never per-ball)
         await hub.register_viewer("demo", "conn-1", ttl_seconds=30)
         assert await hub.get_viewer_count("demo") == 1
-        await sim.emit_single_ball("demo", forced_outcome="6")
+        for outcome in ("6", "4", "0", "1", "2", "1"):
+            await sim.emit_single_ball("demo", forced_outcome=outcome)
         await asyncio.sleep(0.1)
 
-        assert "commentary" in ai_calls, "Expected AI call when viewer is connected"
+        assert ai_calls == ["batch:6"], f"Expected 1 batched AI call when viewer is connected, got {ai_calls}"
 
         # Cleanup viewer -> count returns to 0
         await hub.remove_viewer("demo", "conn-1")

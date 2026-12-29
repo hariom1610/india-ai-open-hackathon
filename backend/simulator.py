@@ -10,8 +10,9 @@ from typing import Any
 
 from backend.ai_service import (
     AIService,
-    deterministic_commentary,
+    clean_commentary_line,
     deterministic_innings_summary,
+    format_ball_commentary,
 )
 from backend.config import Settings
 from backend.cricket import (
@@ -235,6 +236,17 @@ class BallSimulator:
 
         assert delivery is not None
         game_no = match.current_game_no
+        template_commentary = format_ball_commentary(
+            over_num=delivery.over_num,
+            ball_in_over=delivery.ball_in_over,
+            batter=delivery.batter,
+            bowler=delivery.bowler,
+            runs=delivery.runs,
+            extras=delivery.extras,
+            extra_type=delivery.extra_type,
+            is_wicket=delivery.is_wicket,
+            wicket_type=delivery.wicket_type,
+        )
 
         ball = await self._store.append_ball(
             match_id=match.id,
@@ -250,7 +262,7 @@ class BallSimulator:
             wicket_type=delivery.wicket_type,
             batter=delivery.batter,
             bowler=delivery.bowler,
-            commentary=None,
+            commentary=template_commentary,
         )
         all_balls = [*existing_balls, ball]
         scoreboard = compute_scoreboard(
@@ -283,23 +295,27 @@ class BallSimulator:
             wicket_type=ball.wicket_type,
             batter=ball.batter,
             bowler=ball.bowler,
-            commentary=None,
+            commentary=ball.commentary,
             created_at=ball.created_at,
             scoreboard=scoreboard,
         )
 
-        # Broadcast raw ball event IMMEDIATELY (non-blocking)
+        # Broadcast ball event IMMEDIATELY with template commentary (non-blocking)
         await self._hub.publish_event(match.id, ball_event.model_dump())
 
-        # Asynchronous non-blocking AI commentary update (LLM only for 4/6/W/over end)
-        self._track_bg_task(
-            self._generate_and_publish_commentary(
-                match.id, ball, over_completed=delivery.over_completed
-            )
-        )
-
-        # On over completion OR mid-over innings completion: score predictions & broadcast leaderboard
+        # On over completion OR mid-over innings completion:
+        # batch AI commentary (1 call for all balls in the over) & score predictions
         if delivery.over_completed or innings_completed:
+            over_balls = [
+                b
+                for b in all_balls
+                if b.game_no == ball.game_no
+                and b.innings == delivery.innings
+                and b.over_num == delivery.over_num
+            ]
+            self._track_bg_task(
+                self._generate_and_publish_over_commentary(match.id, over_balls)
+            )
             self._track_bg_task(
                 self._score_over_predictions(
                     match.id,
@@ -460,28 +476,43 @@ class BallSimulator:
 
         return scored_count
 
-    async def _generate_and_publish_commentary(
-        self, match_id: str, ball: Any, over_completed: bool = False
+    async def _generate_and_publish_over_commentary(
+        self, match_id: str, over_balls: list[Any]
     ) -> None:
+        if not over_balls:
+            return
         try:
             viewers = await self._hub.get_viewer_count(match_id)
             if viewers <= 0:
-                text = deterministic_commentary(ball)
-            else:
-                text = await self._ai.generate_commentary(
-                    ball, over_completed=over_completed
-                )
-            await self._store.update_ball_commentary(match_id, ball.seq, text)
-            ev = WsCommentaryUpdateEvent(
-                type="commentary_update",
-                match_id=match_id,
-                game_no=ball.game_no,
-                seq=ball.seq,
-                commentary=text,
-            )
-            await self._hub.publish_event(match_id, ev.model_dump())
+                return
+            updates = await self._ai.generate_batch_commentary(over_balls)
+            if not isinstance(updates, dict):
+                return
         except Exception as exc:
-            logger.warning("Commentary task failed for %s seq %s: %s", match_id, ball.seq, exc)
+            logger.warning("Batch commentary task failed for %s: %s", match_id, exc)
+            return
+
+        for ball in over_balls:
+            line = clean_commentary_line(updates.get(ball.seq))
+            if line is None:
+                continue
+            try:
+                await self._store.update_ball_commentary(match_id, ball.seq, line)
+                ev = WsCommentaryUpdateEvent(
+                    type="commentary_update",
+                    match_id=match_id,
+                    game_no=ball.game_no,
+                    seq=ball.seq,
+                    commentary=line,
+                )
+                await self._hub.publish_event(match_id, ev.model_dump())
+            except Exception as exc:
+                logger.warning(
+                    "Commentary update failed for %s seq %s: %s",
+                    match_id,
+                    ball.seq,
+                    exc,
+                )
 
     async def _score_over_predictions(
         self,

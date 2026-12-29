@@ -150,6 +150,46 @@ def _parse_strict_json_object(raw: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def clean_commentary_line(value: Any, max_chars: int = 220) -> str | None:
+    """Normalize a single commentary line; reject non-strings and empty text."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub("", value)
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_chars]
+
+
+def parse_batch_commentary_json(raw: str, valid_seqs: set[int]) -> dict[int, str]:
+    """Parse a JSON list of {seq, commentary} objects, keeping only valid entries."""
+    candidate = raw.strip()
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        parsed = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+
+    result: dict[int, str] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        seq = item.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            continue
+        if seq not in valid_seqs or seq in result:
+            continue
+        line = clean_commentary_line(item.get("commentary"))
+        if line is None:
+            continue
+        result[seq] = line
+    return result
+
+
 def _estimate_tokens(text: str, max_output: int) -> int:
     # Conservative estimate (~4 chars/token) + safety buffer + max output
     return max(20, (len(text) // 3) + max_output + 16)
@@ -169,25 +209,57 @@ def _extract_usage_tokens(response: Any) -> int | None:
     return None
 
 
+def format_ball_commentary(
+    *,
+    over_num: int,
+    ball_in_over: int,
+    batter: str,
+    bowler: str,
+    runs: int,
+    extras: int = 0,
+    extra_type: str | None = None,
+    is_wicket: bool = False,
+    wicket_type: str | None = None,
+) -> str:
+    """Template commentary line generated strictly from ball data."""
+    ov = f"{over_num}.{ball_in_over}"
+    if is_wicket:
+        wt = wicket_type or "out"
+        return f"{ov} Wicket: {bowler} dismisses {batter} ({wt})"
+    if extra_type == "wide":
+        unit = "extra" if extras == 1 else "extras"
+        return f"{ov} Wide from {bowler}, {extras} {unit} added"
+    if extra_type == "noball":
+        if runs > 0:
+            return f"{ov} No-ball from {bowler}, {runs} off the bat"
+        return f"{ov} No-ball from {bowler}"
+    if extra_type in ("bye", "legbye", "penalty"):
+        label = "Leg-bye" if extra_type == "legbye" else extra_type.capitalize()
+        unit = "extra" if extras == 1 else "extras"
+        return f"{ov} {label} off {bowler}, {extras} {unit}"
+    if runs == 6:
+        return f"{ov} Six. {batter} clears the boundary off {bowler}"
+    if runs == 4:
+        return f"{ov} Four. {batter} finds the boundary off {bowler}"
+    if runs == 0:
+        return f"{ov} Dot ball from {bowler} to {batter}"
+    unit = "run" if runs == 1 else "runs"
+    return f"{ov} {batter} takes {runs} {unit} off {bowler}"
+
+
 def deterministic_commentary(ball: Ball) -> str:
-    """Crisp, realistic fallback commentary generated strictly from ball JSON."""
-    ov = f"{ball.over_num}.{ball.ball_in_over}"
-    if ball.is_wicket:
-        wt = ball.wicket_type or "out"
-        return f"OUT! {ov} {ball.bowler} strikes — {ball.batter} is {wt}!"
-    if ball.extra_type == "wide":
-        return f"{ov} Wide ball from {ball.bowler}, {ball.extras} extra added."
-    if ball.extra_type == "noball":
-        extra_note = f" and {ball.runs} off the bat!" if ball.runs > 0 else "."
-        return f"{ov} No-ball from {ball.bowler}{extra_note}"
-    if ball.runs == 6:
-        return f"SIX! {ov} {ball.batter} launches {ball.bowler} deep into the stands!"
-    if ball.runs == 4:
-        return f"FOUR! {ov} {ball.batter} creams {ball.bowler} through the gap!"
-    if ball.runs == 0:
-        return f"{ov} Dot ball. {ball.bowler} keeps it tight to {ball.batter}."
-    unit = "run" if ball.runs == 1 else "runs"
-    return f"{ov} {ball.batter} works {ball.bowler} for {ball.runs} {unit}."
+    """Fallback commentary generated strictly from ball JSON."""
+    return format_ball_commentary(
+        over_num=ball.over_num,
+        ball_in_over=ball.ball_in_over,
+        batter=ball.batter,
+        bowler=ball.bowler,
+        runs=ball.runs,
+        extras=ball.extras,
+        extra_type=ball.extra_type,
+        is_wicket=ball.is_wicket,
+        wicket_type=ball.wicket_type,
+    )
 
 
 def deterministic_moderation(text: str) -> tuple[bool, str | None]:
@@ -915,6 +987,72 @@ class AIService:
             if text:
                 return text.splitlines()[0].strip()[:220]
         return deterministic_commentary(ball)
+
+    # ------------------------------------------------------------------
+    # T07: Batched 1-line commentary per over or innings end (ball data only)
+    # ------------------------------------------------------------------
+
+    async def generate_batch_commentary(self, balls: list[Ball]) -> dict[int, str]:
+        """Generate one commentary line per ball in a single batched AI call.
+
+        Returns only valid lines keyed by `seq`; missing or invalid entries are
+        omitted so callers keep the template line already attached to each ball.
+        """
+        if not balls:
+            return {}
+
+        valid_seqs = {int(b.seq) for b in balls}
+        payload = [
+            {
+                "seq": b.seq,
+                "over": f"{b.over_num}.{b.ball_in_over}",
+                "is_legal": b.is_legal,
+                "batter": b.batter,
+                "bowler": b.bowler,
+                "runs": b.runs,
+                "extras": b.extras,
+                "extra_type": b.extra_type,
+                "is_wicket": b.is_wicket,
+                "wicket_type": b.wicket_type,
+            }
+            for b in balls
+        ]
+        prompt = (
+            "Write ONE crisp cricket commentary line (max 18 words, no exclamation marks) "
+            "for each ball in the JSON array below, using ONLY the facts in that ball's object.\n"
+            'Respond ONLY as a JSON array of objects, each with integer "seq" and string "commentary":\n'
+            '[{"seq": 1, "commentary": "..."}]\n'
+            f"BALLS_JSON: {json.dumps(payload, separators=(',', ':'))}"
+        )
+        sys_prompt = (
+            "You are a concise cricket commentator. Use only facts present in BALLS_JSON. "
+            "Output only a valid JSON array matching the requested schema."
+        )
+        max_output_tokens = min(900, max(120, len(balls) * 48))
+
+        raw: str | None = None
+        for tier in ("tier1", "tier2"):
+            raw, _ = await self._call_tier(
+                tier=tier,  # type: ignore[arg-type]
+                prompt=prompt,
+                system_instruction=sys_prompt,
+                max_output_tokens=max_output_tokens,
+                temperature=0.5,
+            )
+            if raw is not None:
+                break
+
+        if raw is None:
+            return {}
+
+        parsed = parse_batch_commentary_json(raw, valid_seqs)
+        if len(parsed) < len(valid_seqs):
+            logger.warning(
+                "Batch commentary returned %d/%d valid lines; keeping template for missing/invalid entries.",
+                len(parsed),
+                len(valid_seqs),
+            )
+        return parsed
 
     # ------------------------------------------------------------------
     # M5: Chat moderation (pre-filter -> Tier 1 -> Tier 2 -> fail-closed when AI unavailable)
