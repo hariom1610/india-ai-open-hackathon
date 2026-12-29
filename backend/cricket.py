@@ -396,17 +396,13 @@ def compute_scoreboard(
     )
 
 
-def compute_match_stats(
+def _build_innings_stats(
     match: Match,
-    balls: list[Ball],
-    innings: InningsNumber | None = None,
+    game_balls: list[Ball],
+    target_innings: InningsNumber,
 ) -> dict[str, Any]:
-    """Build deterministic verified JSON stats snapshot for grounded AI Q&A & summaries."""
-    game_balls = [b for b in balls if b.game_no == match.current_game_no]
-    scoreboard = compute_scoreboard(match, game_balls)
-    target_innings = innings or scoreboard.innings
+    """Compute complete stats for one innings of the current game."""
     inn_balls = [b for b in game_balls if b.innings == target_innings]
-
     total_runs, total_wickets, legal_balls = _compute_innings_totals(inn_balls)
     fours = sum(1 for b in inn_balls if b.runs == 4)
     sixes = sum(1 for b in inn_balls if b.runs == 6)
@@ -460,18 +456,18 @@ def compute_match_stats(
         if b.is_wicket:
             over_wickets[b.over_num] = over_wickets.get(b.over_num, 0) + 1
 
-    top_batters = sorted(
+    all_batters = sorted(
         batter_totals.values(),
         key=lambda x: (-x["runs"], x["balls"], x["name"]),
-    )[:5]
-    for bt in top_batters:
+    )
+    for bt in all_batters:
         bt["strike_rate"] = round((bt["runs"] / bt["balls"]) * 100, 1) if bt["balls"] > 0 else 0.0
 
-    top_bowlers = sorted(
+    all_bowlers = sorted(
         bowler_totals.values(),
         key=lambda x: (-x["wickets"], x["runs"], x["name"]),
-    )[:5]
-    for bw in top_bowlers:
+    )
+    for bw in all_bowlers:
         bw["overs"] = format_overs(bw["legal_balls"])
         bw["economy"] = compute_run_rate(bw["runs"], bw["legal_balls"])
 
@@ -486,10 +482,6 @@ def compute_match_stats(
     bowling_team = match.team_b if target_innings == 1 else match.team_a
 
     return {
-        "match_id": match.id,
-        "game_no": match.current_game_no,
-        "team_a": match.team_a,
-        "team_b": match.team_b,
         "innings": target_innings,
         "batting_team": batting_team,
         "bowling_team": bowling_team,
@@ -498,20 +490,65 @@ def compute_match_stats(
         "overs": format_overs(legal_balls),
         "legal_balls": legal_balls,
         "run_rate": compute_run_rate(total_runs, legal_balls),
-        "target": scoreboard.target if target_innings == 2 else None,
-        "required_run_rate": scoreboard.required_run_rate if target_innings == 2 else None,
         "fours": fours,
         "sixes": sixes,
         "boundaries": fours + sixes,
         "extras": extras_breakdown,
         "last_six_balls": last_six_balls,
-        "current_batters": [b.model_dump() for b in scoreboard.batters],
-        "current_bowler": scoreboard.bowler.model_dump() if scoreboard.bowler else None,
-        "top_batters": top_batters,
-        "top_bowlers": top_bowlers,
+        "top_batters": [dict(bt) for bt in all_batters[:5]],
+        "top_bowlers": [dict(bw) for bw in all_bowlers[:5]],
+        "all_batters": all_batters,
+        "all_bowlers": all_bowlers,
         "over_summary": over_summary,
         "total_balls_recorded": len(inn_balls),
     }
+
+
+def compute_match_stats(
+    match: Match,
+    balls: list[Ball],
+    innings: InningsNumber | None = None,
+) -> dict[str, Any]:
+    """Build deterministic verified JSON stats snapshot for grounded AI Q&A & summaries."""
+    game_balls = [b for b in balls if b.game_no == match.current_game_no]
+    scoreboard = compute_scoreboard(match, game_balls)
+    target_innings = innings or scoreboard.innings
+    active_stats = _build_innings_stats(match, game_balls, target_innings)
+    is_current_innings = target_innings == scoreboard.innings
+
+    target = scoreboard.target if target_innings == 2 else None
+    runs_needed = max(0, target - active_stats["runs"]) if target is not None else None
+
+    result: dict[str, Any] = {
+        "match_id": match.id,
+        "game_no": match.current_game_no,
+        "team_a": match.team_a,
+        "team_b": match.team_b,
+        "status": scoreboard.status,
+        "result": scoreboard.result,
+        **active_stats,
+        "target": target,
+        "runs_needed": runs_needed,
+        "required_run_rate": scoreboard.required_run_rate if target_innings == 2 else None,
+        "current_batters": [b.model_dump() for b in scoreboard.batters] if is_current_innings else [],
+        "current_bowler": (
+            scoreboard.bowler.model_dump()
+            if (scoreboard.bowler and is_current_innings)
+            else None
+        ),
+    }
+
+    if innings is None:
+        innings_stats: dict[str, dict[str, Any]] = {}
+        inn1 = active_stats if target_innings == 1 else _build_innings_stats(match, game_balls, 1)
+        innings_stats["1"] = inn1
+        has_inn2 = scoreboard.innings == 2 or any(b.innings == 2 for b in game_balls)
+        if has_inn2:
+            inn2 = active_stats if target_innings == 2 else _build_innings_stats(match, game_balls, 2)
+            innings_stats["2"] = inn2
+        result["innings_stats"] = innings_stats
+
+    return result
 
 
 @dataclass
