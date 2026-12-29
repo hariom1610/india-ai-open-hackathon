@@ -448,26 +448,42 @@ class MatchSimCursor:
     innings: InningsNumber = 1
     legal_balls_in_innings: int = 0
     wickets_in_innings: int = 0
+    runs_in_innings: int = 0
+    target: int | None = None
     striker_idx: int = 0
     non_striker_idx: int = 1
     next_batter_idx: int = 2
     rng: random.Random = field(default_factory=random.Random)
+
+    def _is_target_reached(self) -> bool:
+        return (
+            self.innings == 2
+            and self.target is not None
+            and self.runs_in_innings >= self.target
+        )
 
     @classmethod
     def from_balls(cls, balls: list[Ball]) -> "MatchSimCursor":
         cursor = cls()
         if not balls:
             return cursor
-        last_innings = balls[-1].innings
+        game_balls = [b for b in balls if b.game_no == balls[-1].game_no]
+        last_innings = game_balls[-1].innings
         cursor.innings = last_innings
-        inn_balls = [b for b in balls if b.innings == last_innings]
+        inn1_balls = [b for b in game_balls if b.innings == 1]
+        if last_innings == 2 and inn1_balls:
+            inn1_runs, _, _ = _compute_innings_totals(inn1_balls)
+            cursor.target = inn1_runs + 1
+        inn_balls = [b for b in game_balls if b.innings == last_innings]
         cursor.legal_balls_in_innings = 0
         cursor.wickets_in_innings = 0
+        cursor.runs_in_innings = 0
         cursor.striker_idx = 0
         cursor.non_striker_idx = 1
         cursor.next_batter_idx = 2
 
         for b in inn_balls:
+            cursor.runs_in_innings += b.runs + b.extras
             if b.is_legal:
                 cursor.legal_balls_in_innings += 1
             if b.is_wicket:
@@ -500,9 +516,12 @@ class MatchSimCursor:
         if (
             self.legal_balls_in_innings >= MAX_OVERS_PER_INNINGS * 6
             or self.wickets_in_innings >= MAX_WICKETS_PER_INNINGS
+            or self._is_target_reached()
         ):
             if self.innings == 1:
                 self.innings = 2
+                self.target = self.runs_in_innings + 1
+                self.runs_in_innings = 0
                 self.legal_balls_in_innings = 0
                 self.wickets_in_innings = 0
                 self.striker_idx = 0
@@ -510,6 +529,8 @@ class MatchSimCursor:
                 self.next_batter_idx = 2
             else:
                 self.innings = 1
+                self.target = None
+                self.runs_in_innings = 0
                 self.legal_balls_in_innings = 0
                 self.wickets_in_innings = 0
                 self.striker_idx = 0
@@ -572,6 +593,7 @@ class MatchSimCursor:
         ball_in_over = ball_in_over_before + (1 if is_legal else 0)
         if is_legal:
             self.legal_balls_in_innings += 1
+        self.runs_in_innings += runs + extras
 
         if is_wicket:
             self.wickets_in_innings += 1
@@ -588,6 +610,7 @@ class MatchSimCursor:
         innings_completed = (
             self.legal_balls_in_innings >= MAX_OVERS_PER_INNINGS * 6
             or self.wickets_in_innings >= MAX_WICKETS_PER_INNINGS
+            or self._is_target_reached()
         )
 
         return GeneratedDelivery(
