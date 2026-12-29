@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     simulator_auto_start: bool = True
     simulator_lock_ttl_ms: int = 8000
     max_ws_message_bytes: int = 4096
-    ws_max_connections_per_ip: int = Field(default=25, ge=1, le=5000)
+    ws_max_connections_per_ip: int = Field(default=200, ge=1, le=5000)
     chat_rate_limit_count: int = 5
     chat_rate_limit_window_seconds: int = 10
     ask_rate_limit_count: int = 10

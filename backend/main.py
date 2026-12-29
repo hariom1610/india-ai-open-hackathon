@@ -725,19 +725,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             await websocket.close(code=1008)
             return
 
-        match = await store.get_match(match_id)
-        if not match:
-            err = WsErrorEvent(code="not_found", message=f"Match '{match_id}' not found.")
-            await websocket.send_json(err.model_dump())
-            await websocket.close(code=1008)
-            return
-
         ws_conns_by_ip[client_ip] += 1
         viewer_conn_id = f"ws-{uuid.uuid4().hex[:12]}"
-        await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=60)
+        registered_viewer = False
         last_sent_seq = since_seq
 
         try:
+            match = await store.get_match(match_id)
+            if not match:
+                err = WsErrorEvent(code="not_found", message=f"Match '{match_id}' not found.")
+                await websocket.send_json(err.model_dump())
+                await websocket.close(code=1008)
+                return
+
+            await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=60)
+            registered_viewer = True
             # Step 1 & 2: Subscribe FIRST and buffer all incoming events into `queue`
             async with hub.subscribe(match_id) as queue:
                 # Step 3: Query authoritative store.
@@ -907,7 +909,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
         finally:
-            await hub.remove_viewer(match_id, viewer_conn_id)
+            if registered_viewer:
+                await hub.remove_viewer(match_id, viewer_conn_id)
             if ws_conns_by_ip[client_ip] <= 1:
                 ws_conns_by_ip.pop(client_ip, None)
             else:
