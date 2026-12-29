@@ -55,7 +55,7 @@ Want the deeper story (plus plain-English answers to tough technical questions)?
 | Backend | FastAPI (Python), Pydantic v2, async WebSockets | Clean, fast API with two stateless replicas (`api-1`, `api-2`) |
 | Traffic & Real-Time | Nginx (`least_conn`), Redis Pub/Sub & distributed locks | Smooth horizontal scaling, rate limits, and zero-gap live delivery |
 | Database & Auth | Supabase PostgreSQL (RLS on all 6 tables) + Supabase Auth | Verified JWTs, server-side RBAC, normalized schema |
-| AI & Safety | 3-tier `LLMRateLimiter` (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `helium`) | Atomic RPM/TPM/RPD tracking with deterministic fallbacks — never blocks or hallucinates |
+| AI & Safety | 3-tier `LLMRateLimiter` (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-helium`) | Atomic RPM/TPM/RPD tracking with deterministic fallbacks — never blocks or hallucinates |
 
 ---
 

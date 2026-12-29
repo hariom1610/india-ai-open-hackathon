@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     small_model_name: str = "gemini-3.1-flash-lite"
     mid_model_name: str = "gemini-3.5-flash-lite"
-    big_model_name: str = "helium"
+    big_model_name: str = "gemini-helium"
 
     # Seed Admin Account (optional, never hardcoded)
     admin_email: str = ""

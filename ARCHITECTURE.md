@@ -44,7 +44,7 @@ flowchart TD
     Req["Incoming AI Request"]
     T1["Tier 1: gemini-3.1-flash-lite<br/>13 RPM · 240k TPM · 450 RPD<br/>Commentary & Chat Moderation"]
     T2["Tier 2: gemini-3.5-flash-lite<br/>13 RPM · 250k TPM · 500 RPD<br/>Ask the Match & Overflow"]
-    T3["Tier 3: helium<br/>4 RPM · 250k TPM · 18 RPD<br/>Innings Summaries"]
+    T3["Tier 3: gemini-helium<br/>4 RPM · 250k TPM · 18 RPD<br/>Innings Summaries"]
     FB["Built-in Deterministic Fallback<br/>(Instant template / lexicon filter / SQL stats)"]
 
     Req -->|"Commentary / Chat"| T1
@@ -61,7 +61,7 @@ flowchart TD
 |---|---|---:|---:|---:|---|---|
 | Tier 1 | `gemini-3.1-flash-lite` | 13 | 240,000 | 450 | Key-event commentary (4/6/W/over-end) & chat moderation | Cascade to Tier 2 |
 | Tier 2 | `gemini-3.5-flash-lite` | 13 | 250,000 | 500 | "Ask the Match" & Tier 1 overflow | Deterministic stats (Q&A/commentary); **fail-closed (`503`)** for moderation |
-| Tier 3 | `helium` | 4 | 250,000 | 18 | Innings summaries (when viewers > 0) | Cascade to Tier 2, then top-3 deterministic highlights |
+| Tier 3 | `gemini-helium` | 4 | 250,000 | 18 | Innings summaries (when viewers > 0) | Cascade to Tier 2, then top-3 deterministic highlights |
 
 *Note: Model tier names are hidden from public API responses (`AskResponse` and innings summaries REST/WS) and exposed only on the admin-only `GET /api/health/quota` endpoint.*
 
