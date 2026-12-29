@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     require_shared_store: bool = False
     trusted_proxy_ips: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-    simulator_interval_seconds: float = Field(default=2.5, gt=0.1, le=30.0)
+    simulator_interval_seconds: float = Field(default=2.0, gt=0.1, le=30.0)
     simulator_auto_start: bool = True
     simulator_lock_ttl_ms: int = 8000
     max_ws_message_bytes: int = 4096
