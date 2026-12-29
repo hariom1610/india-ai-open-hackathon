@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     simulator_lock_ttl_ms: int = 8000
     max_ws_message_bytes: int = 4096
     ws_max_connections_per_ip: int = Field(default=200, ge=1, le=5000)
+    viewer_ttl_seconds: int = Field(default=60, ge=5, le=3600)
+    viewer_heartbeat_interval_seconds: float = Field(default=20.0, gt=0.0, le=600.0)
     chat_rate_limit_count: int = 5
     chat_rate_limit_window_seconds: int = 10
     ask_rate_limit_count: int = 10

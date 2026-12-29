@@ -13,7 +13,7 @@ import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -70,10 +70,18 @@ def channel_for_match(match_id: str) -> str:
 class RedisHub:
     """Async Redis wrapper with seamless in-memory fallback."""
 
-    def __init__(self, redis_url: str = "") -> None:
+    def __init__(
+        self,
+        redis_url: str = "",
+        *,
+        wall_clock_fn: Callable[[], float] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
         self._redis_url = redis_url.strip()
         self._client: Any = None
         self._using_redis = False
+        self._wall_clock_fn = wall_clock_fn
+        self._monotonic_fn = monotonic_fn
 
         # In-memory fallback state
         self._mem_lock = asyncio.Lock()
@@ -266,26 +274,36 @@ class RedisHub:
     # Distributed Viewer Presence (avoids AI spend with 0 viewers)
     # ------------------------------------------------------------------
 
+    def _wall_now(self) -> float:
+        return self._wall_clock_fn() if self._wall_clock_fn is not None else time.time()
+
+    def _mono_now(self) -> float:
+        return self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
+
     async def register_viewer(
         self, match_id: str, conn_id: str, ttl_seconds: int = 60
     ) -> None:
-        now_ms = int(time.time() * 1000)
-        expires_ms = now_ms + (max(5, ttl_seconds) * 1000)
+        now_ms = int(self._wall_now() * 1000)
+        ttl = max(5, int(ttl_seconds))
+        expires_ms = now_ms + (ttl * 1000)
         key = f"viewers:{match_id}"
         if self._using_redis and self._client is not None:
             try:
                 pipe = self._client.pipeline()
                 pipe.zremrangebyscore(key, "-inf", now_ms)
                 pipe.zadd(key, {conn_id: expires_ms})
-                pipe.expire(key, max(30, ttl_seconds + 30))
+                pipe.expire(key, max(30, ttl + 30))
                 await pipe.execute()
                 return
             except Exception as exc:
                 logger.warning("Redis register_viewer error: %s; using memory fallback.", exc)
-        now_mono = time.monotonic()
+        now_mono = self._mono_now()
         async with self._mem_lock:
             viewers = self._mem_viewers.setdefault(match_id, {})
-            viewers[conn_id] = now_mono + max(5, ttl_seconds)
+            expired = [cid for cid, exp in viewers.items() if exp <= now_mono]
+            for cid in expired:
+                viewers.pop(cid, None)
+            viewers[conn_id] = now_mono + ttl
 
     async def remove_viewer(self, match_id: str, conn_id: str) -> None:
         key = f"viewers:{match_id}"
@@ -303,7 +321,7 @@ class RedisHub:
                     self._mem_viewers.pop(match_id, None)
 
     async def get_viewer_count(self, match_id: str) -> int:
-        now_ms = int(time.time() * 1000)
+        now_ms = int(self._wall_now() * 1000)
         key = f"viewers:{match_id}"
         if self._using_redis and self._client is not None:
             try:
@@ -314,7 +332,7 @@ class RedisHub:
                 return int(res[1] or 0)
             except Exception as exc:
                 logger.warning("Redis get_viewer_count error: %s; using memory fallback.", exc)
-        now_mono = time.monotonic()
+        now_mono = self._mono_now()
         async with self._mem_lock:
             viewers = self._mem_viewers.get(match_id)
             if not viewers:

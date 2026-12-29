@@ -8,7 +8,7 @@ import logging
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -59,6 +59,30 @@ logger = logging.getLogger(__name__)
 
 _MATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _MAX_SINCE_SEQ = 10_000_000
+
+
+async def run_viewer_heartbeat(
+    hub: RedisHub,
+    match_id: str,
+    conn_id: str,
+    interval_seconds: float,
+    ttl_seconds: int,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Refresh viewer presence on an interval while the WebSocket stays open."""
+    while True:
+        await sleep_fn(interval_seconds)
+        try:
+            await hub.register_viewer(match_id, conn_id, ttl_seconds=ttl_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Viewer heartbeat refresh failed for match=%s conn=%s: %s",
+                match_id,
+                conn_id,
+                exc,
+            )
 
 
 def _is_trusted_proxy(peer_host: str, trusted_proxies: set[str]) -> bool:
@@ -728,6 +752,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         ws_conns_by_ip[client_ip] += 1
         viewer_conn_id = f"ws-{uuid.uuid4().hex[:12]}"
         registered_viewer = False
+        heartbeat_task: asyncio.Task[None] | None = None
         last_sent_seq = since_seq
 
         try:
@@ -738,8 +763,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 await websocket.close(code=1008)
                 return
 
-            await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=60)
+            viewer_ttl = settings.viewer_ttl_seconds
+            heartbeat_interval = settings.viewer_heartbeat_interval_seconds
+            heartbeat_sleep = getattr(
+                websocket.app.state, "viewer_heartbeat_sleep", asyncio.sleep
+            )
+            await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=viewer_ttl)
             registered_viewer = True
+            heartbeat_task = asyncio.create_task(
+                run_viewer_heartbeat(
+                    hub=hub,
+                    match_id=match_id,
+                    conn_id=viewer_conn_id,
+                    interval_seconds=heartbeat_interval,
+                    ttl_seconds=viewer_ttl,
+                    sleep_fn=heartbeat_sleep,
+                )
+            )
             # Step 1 & 2: Subscribe FIRST and buffer all incoming events into `queue`
             async with hub.subscribe(match_id) as queue:
                 # Step 3: Query authoritative store.
@@ -909,6 +949,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
         finally:
+            if heartbeat_task is not None:
+                if not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Viewer heartbeat task ended with error for %s (%s): %s",
+                        match_id,
+                        viewer_conn_id,
+                        exc,
+                    )
             if registered_viewer:
                 await hub.remove_viewer(match_id, viewer_conn_id)
             if ws_conns_by_ip[client_ip] <= 1:
