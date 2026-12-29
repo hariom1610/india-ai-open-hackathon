@@ -22,7 +22,7 @@ from backend.config import Settings, get_settings
 from backend.cricket import MAX_OVERS_PER_INNINGS, compute_match_stats, compute_scoreboard
 from backend.llm_limiter import LLMRateLimiter
 from backend.redis_hub import RedisHub
-from backend.simulator import BallSimulator
+from backend.simulator import BallSimulator, sanitize_public_leaderboard_entries
 from backend.store import DuplicatePredictionError, StoreProtocol, create_store
 from shared.contracts import (
     AdminMetricsResponse,
@@ -59,6 +59,22 @@ logger = logging.getLogger(__name__)
 
 _MATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _MAX_SINCE_SEQ = 10_000_000
+
+
+def sanitize_ws_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Strip private user_ids from public WebSocket leaderboard_update events."""
+    if event.get("type") != "leaderboard_update":
+        return event
+    raw_lb = event.get("leaderboard")
+    if not isinstance(raw_lb, list):
+        return event
+    sanitized_lb = [
+        {k: v for k, v in entry.items() if k != "user_id"} | {"is_self": False}
+        if isinstance(entry, dict)
+        else entry
+        for entry in raw_lb
+    ]
+    return {**event, "leaderboard": sanitized_lb}
 
 
 async def run_viewer_heartbeat(
@@ -414,17 +430,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 current_user_id = u.id
             except HTTPException:
                 pass
-        return [
-            LeaderboardEntry(
-                rank=e.rank,
-                user_id=None,
-                user_name=e.user_name,
-                points=e.points,
-                predictions_scored=e.predictions_scored,
-                is_self=bool(current_user_id and e.user_id == current_user_id),
-            )
-            for e in entries
-        ]
+        return sanitize_public_leaderboard_entries(entries, current_user_id=current_user_id)
 
     @app.get("/api/leaderboard", response_model=LeaderboardResponse, response_model_exclude_none=True)
     async def get_all_time_leaderboard(request: Request) -> LeaderboardResponse:
@@ -886,7 +892,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         if ev_seq <= last_sent_seq:
                             continue
                         last_sent_seq = ev_seq
-                    await websocket.send_json(event)
+                    await websocket.send_json(sanitize_ws_event(event))
 
                 # Signal end of replay/buffer drain so clients only animate
                 # and trigger alerts for genuine live events arriving afterward.
@@ -927,7 +933,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                 if ev_seq <= last_sent_seq:
                                     continue
                                 last_sent_seq = ev_seq
-                            await websocket.send_json(event)
+                            await websocket.send_json(sanitize_ws_event(event))
                     except WebSocketDisconnect:
                         return
 

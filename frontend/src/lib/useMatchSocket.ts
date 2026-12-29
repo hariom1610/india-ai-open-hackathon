@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, getStoredToken } from "./api";
 import {
   getLastSeqSync,
   loadCachedSnapshot,
@@ -13,6 +13,7 @@ import {
   createEmptyMatchCursor,
   isLivePostReplayBall,
   mergeBallIntoFeed,
+  shouldRefetchLeaderboardOnWsUpdate,
   shouldRolloverGame,
 } from "./socketState";
 import type {
@@ -67,6 +68,7 @@ export function useMatchSocket({
   const seenChatIdsRef = useRef<Set<number>>(new Set());
   const lastSeqRef = useRef<number>(0);
   const gameNoRef = useRef<number | null>(null);
+  const lbReqSeqRef = useRef<number>(0);
   const replayCompleteRef = useRef<boolean>(false);
   const scoreboardRef = useRef<Scoreboard | null>(null);
   const ballsRef = useRef<Ball[]>([]);
@@ -94,9 +96,15 @@ export function useMatchSocket({
     [matchId]
   );
 
+  const updateLeaderboard = useCallback((entries: LeaderboardEntry[]) => {
+    lbReqSeqRef.current += 1;
+    setLeaderboard(entries);
+  }, []);
+
   const rolloverToGame = useCallback(
     (nextGameNo: number, nextScoreboard: Scoreboard | null = null) => {
       gameNoRef.current = nextGameNo;
+      lbReqSeqRef.current += 1;
       ballsRef.current = [];
       scoreboardRef.current = nextScoreboard;
       setBalls([]);
@@ -125,6 +133,7 @@ export function useMatchSocket({
         gameNoRef.current = merged.gameNo;
       }
       if (merged.gameChanged) {
+        lbReqSeqRef.current += 1;
         setInningsSummaries([]);
         setLeaderboard([]);
         setLiveBallSeqs(new Set());
@@ -182,6 +191,7 @@ export function useMatchSocket({
     seenChatIdsRef.current = new Set();
     lastSeqRef.current = emptyCursor.lastSeq;
     gameNoRef.current = emptyCursor.gameNo;
+    lbReqSeqRef.current += 1;
     replayCompleteRef.current = false;
     scoreboardRef.current = emptyCursor.scoreboard;
     ballsRef.current = emptyCursor.balls;
@@ -222,6 +232,7 @@ export function useMatchSocket({
       setIsHydrated(true);
 
       // Fetch scoreboard, balls, leaderboard, chat history, and innings summaries in parallel
+      const hydrateLbReqSeq = ++lbReqSeqRef.current;
       try {
         const [sbRes, ballsRes, lbRes, chatRes, summariesRes] =
           await Promise.allSettled([
@@ -238,6 +249,7 @@ export function useMatchSocket({
           nextScoreboard = sbRes.value;
           const incomingGameNo = nextScoreboard.game_no ?? null;
           if (shouldRolloverGame(gameNoRef.current, incomingGameNo)) {
+            lbReqSeqRef.current += 1;
             ballsRef.current = [];
             setBalls([]);
             setLiveBallSeqs(new Set());
@@ -269,6 +281,7 @@ export function useMatchSocket({
           const targetGameNo =
             nextScoreboard?.game_no ?? maxRetainedGame ?? gameNoRef.current;
           if (shouldRolloverGame(gameNoRef.current, targetGameNo)) {
+            lbReqSeqRef.current += 1;
             ballsRef.current = [];
             setInningsSummaries([]);
             setLeaderboard([]);
@@ -321,7 +334,10 @@ export function useMatchSocket({
           persist(maxSeq, nextScoreboard, ballsRef.current, gameNoRef.current);
         }
 
-        if (lbRes.status === "fulfilled") {
+        if (
+          lbRes.status === "fulfilled" &&
+          hydrateLbReqSeq === lbReqSeqRef.current
+        ) {
           setLeaderboard(lbRes.value.leaderboard);
         }
 
@@ -437,14 +453,30 @@ export function useMatchSocket({
           break;
         }
         case "leaderboard_update": {
-          if (
-            typeof event.game_no === "number" &&
-            gameNoRef.current !== null &&
-            event.game_no < gameNoRef.current
-          ) {
+          const action = shouldRefetchLeaderboardOnWsUpdate(
+            Boolean(getStoredToken()),
+            gameNoRef.current,
+            event.game_no
+          );
+          if (action === "ignore") {
             break;
           }
-          setLeaderboard(event.leaderboard);
+          if (action === "apply") {
+            lbReqSeqRef.current += 1;
+            setLeaderboard(event.leaderboard);
+            break;
+          }
+          const reqSeq = ++lbReqSeqRef.current;
+          void api
+            .getLeaderboard(matchId)
+            .then((res) => {
+              if (disposed || reqSeq !== lbReqSeqRef.current) return;
+              setLeaderboard(res.leaderboard);
+            })
+            .catch(() => {
+              if (disposed || reqSeq !== lbReqSeqRef.current) return;
+              setLeaderboard(event.leaderboard);
+            });
           break;
         }
         case "innings_summary": {
@@ -622,6 +654,6 @@ export function useMatchSocket({
     isHydrated,
     isInitialLoading,
     appendChatMessage,
-    setLeaderboard,
+    setLeaderboard: updateLeaderboard,
   };
 }

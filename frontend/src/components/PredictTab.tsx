@@ -19,6 +19,7 @@ import { SlidingNumber } from "@/components/motion-primitives/sliding-number";
 import { TextMorph } from "@/components/motion-primitives/text-morph";
 import { ApiError, api } from "@/lib/api";
 import { getBallBadge } from "@/lib/ballFormat";
+import { isSelfLeaderboardEntry } from "@/lib/socketState";
 import type {
   Ball,
   InningsNumber,
@@ -177,7 +178,7 @@ export function PredictTab({
     if (lbScope === "all") {
       void refreshLeaderboard(false, "all");
     }
-  }, [lbScope]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lbScope, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -229,9 +230,7 @@ export function PredictTab({
   const activeLeaderboard = lbScope === "all" ? allTimeLb : leaderboard;
 
   const myRank = user
-    ? activeLeaderboard.find(
-        (e) => e.is_self || (e.user_id && e.user_id === user.id)
-      ) ?? null
+    ? activeLeaderboard.find((e) => isSelfLeaderboardEntry(e, true)) ?? null
     : null;
 
   const alreadyLockedOpenOver = Boolean(
@@ -486,9 +485,7 @@ export function PredictTab({
                 </thead>
                 <tbody className="divide-y divide-line">
                   {activeLeaderboard.map((entry) => {
-                    const isMe = Boolean(
-                      entry.is_self || (user && entry.user_id && entry.user_id === user.id)
-                    );
+                    const isMe = isSelfLeaderboardEntry(entry, Boolean(user));
                     const rankBadge =
                       entry.rank === 1
                         ? "border-six-line bg-six-tint text-six"

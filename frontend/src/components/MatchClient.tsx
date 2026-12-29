@@ -188,6 +188,10 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
   const handleAuthSuccess = (auth: AuthResponse) => {
     setUser(auth.user);
     pushToast(`Signed in as ${auth.user.name}`, "success");
+    void api
+      .getLeaderboard(matchId)
+      .then((res) => setLeaderboard(res.leaderboard))
+      .catch(() => undefined);
   };
 
   const handleLogout = () => {

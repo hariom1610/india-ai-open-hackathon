@@ -5,7 +5,9 @@ import {
   computeReconnectDelayMs,
   createEmptyMatchCursor,
   isLivePostReplayBall,
+  isSelfLeaderboardEntry,
   mergeBallIntoFeed,
+  shouldRefetchLeaderboardOnWsUpdate,
   shouldRolloverGame,
 } from "./socketState.ts";
 import {
@@ -204,4 +206,19 @@ test("replay_complete gates ball animations and wicket alerts across reconnects"
   const liveBall = { ...makeBall(16, 1, 4) };
   const mergedLive = mergeBallIntoFeed(merged.balls, merged.seenSeq, merged.lastSeq, null, liveBall);
   assert.equal(isLivePostReplayBall(replayComplete, mergedLive.inserted), true);
+});
+
+test("leaderboard_update refetches authenticated REST to preserve You highlight without user_id", () => {
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(true, 2, 1), "ignore");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(false, 2, 1), "ignore");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(false, 2, 2), "apply");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(false, null, 1), "apply");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(true, 2, 2), "refetch");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(true, 2, 3), "refetch");
+  assert.equal(shouldRefetchLeaderboardOnWsUpdate(true, null, undefined), "refetch");
+
+  assert.equal(isSelfLeaderboardEntry({ is_self: true }, true), true);
+  assert.equal(isSelfLeaderboardEntry({ is_self: true }, false), false);
+  assert.equal(isSelfLeaderboardEntry({ is_self: false }, true), false);
+  assert.equal(isSelfLeaderboardEntry({}, true), false);
 });

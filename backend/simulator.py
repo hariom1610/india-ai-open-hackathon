@@ -27,6 +27,7 @@ from backend.redis_hub import RedisHub
 from backend.store import StoreProtocol
 from shared.contracts import (
     InningsNumber,
+    LeaderboardEntry,
     Match,
     WsBallEvent,
     WsCommentaryUpdateEvent,
@@ -35,6 +36,43 @@ from shared.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def sanitize_public_leaderboard_entries(
+    entries: list[LeaderboardEntry],
+    current_user_id: str | None = None,
+) -> list[LeaderboardEntry]:
+    """Hide private user IDs from public leaderboard entries and mark only current_user_id."""
+    return [
+        LeaderboardEntry(
+            rank=e.rank,
+            user_id=None,
+            user_name=e.user_name,
+            points=e.points,
+            predictions_scored=e.predictions_scored,
+            is_self=bool(current_user_id and e.user_id == current_user_id),
+        )
+        for e in entries
+    ]
+
+
+def build_leaderboard_update_event(
+    match_id: str,
+    game_no: int,
+    innings: InningsNumber,
+    over: int,
+    leaderboard: list[LeaderboardEntry],
+) -> dict[str, Any]:
+    """Build a public WebSocket leaderboard_update payload with user_ids omitted."""
+    ev = WsLeaderboardUpdateEvent(
+        type="leaderboard_update",
+        match_id=match_id,
+        game_no=game_no,
+        innings=innings,
+        over=over,
+        leaderboard=sanitize_public_leaderboard_entries(leaderboard),
+    )
+    return ev.model_dump(exclude_none=True)
 
 
 class BallSimulator:
@@ -397,15 +435,14 @@ class BallSimulator:
             else:
                 assert publish_over is not None
                 last_inn, last_over = publish_over
-            ev = WsLeaderboardUpdateEvent(
-                type="leaderboard_update",
+            ev_payload = build_leaderboard_update_event(
                 match_id=match_id,
                 game_no=game_no,
                 innings=last_inn,
                 over=last_over,
                 leaderboard=leaderboard,
             )
-            await self._hub.publish_event(match_id, ev.model_dump())
+            await self._hub.publish_event(match_id, ev_payload)
         return settled_count
 
     async def _settle_innings_predictions(
@@ -574,15 +611,14 @@ class BallSimulator:
                     match_id, game_no=game_no
                 )
                 last_inn, last_over = max(scored_overs)
-                ev = WsLeaderboardUpdateEvent(
-                    type="leaderboard_update",
+                ev_payload = build_leaderboard_update_event(
                     match_id=match_id,
                     game_no=game_no,
                     innings=last_inn,
                     over=last_over,
                     leaderboard=leaderboard,
                 )
-                await self._hub.publish_event(match_id, ev.model_dump())
+                await self._hub.publish_event(match_id, ev_payload)
                 scored_count += game_settled
 
         return scored_count
@@ -660,15 +696,14 @@ class BallSimulator:
             leaderboard = await self._store.get_leaderboard(
                 match_id, game_no=target_game
             )
-            ev = WsLeaderboardUpdateEvent(
-                type="leaderboard_update",
+            ev_payload = build_leaderboard_update_event(
                 match_id=match_id,
                 game_no=target_game,
                 innings=innings,
                 over=over_num,
                 leaderboard=leaderboard,
             )
-            await self._hub.publish_event(match_id, ev.model_dump())
+            await self._hub.publish_event(match_id, ev_payload)
         except Exception as exc:
             logger.warning(
                 "Prediction scoring failed for %s game %s inn %s over %s: %s",

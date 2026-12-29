@@ -173,3 +173,34 @@ export function isLivePostReplayBall(
 ): boolean {
   return replayComplete && inserted;
 }
+
+/**
+ * Decide how to handle a public WebSocket `leaderboard_update` event.
+ * Public WS events omit `user_id` and always set `is_self: false`, so signed-in
+ * users refetch the authenticated REST leaderboard to keep their "You" highlight.
+ */
+export function shouldRefetchLeaderboardOnWsUpdate(
+  hasAuthToken: boolean,
+  currentGameNo: number | null,
+  eventGameNo?: number | null
+): "ignore" | "apply" | "refetch" {
+  if (
+    typeof eventGameNo === "number" &&
+    currentGameNo !== null &&
+    eventGameNo < currentGameNo
+  ) {
+    return "ignore";
+  }
+  return hasAuthToken ? "refetch" : "apply";
+}
+
+/**
+ * Check whether a leaderboard row belongs to the signed-in user using only
+ * the server-computed `is_self` flag (never raw `user_id`).
+ */
+export function isSelfLeaderboardEntry(
+  entry: { is_self?: boolean },
+  hasUser: boolean
+): boolean {
+  return Boolean(hasUser && entry.is_self);
+}
