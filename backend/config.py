@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     supabase_anon_key: str = ""
     supabase_service_role_key: str = ""
     supabase_jwt_secret: str = ""
+    auto_confirm_signups: bool = True
     database_url: str = ""
 
     # Redis
@@ -89,6 +90,11 @@ class Settings(BaseSettings):
             and "your-project-ref" not in url
             and "your-supabase-" not in key
         )
+
+    @property
+    def is_supabase_service_role_configured(self) -> bool:
+        key = self.supabase_service_role_key.strip()
+        return bool(key) and "your-supabase-" not in key
 
     @property
     def is_jwt_secret_configured(self) -> bool:
