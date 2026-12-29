@@ -27,6 +27,8 @@
 }
 
 @theme inline {
+  --font-sans: var(--font-dm-sans), "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-ibm-plex-mono), "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --color-canvas: var(--color-bg);
   --color-surface: var(--color-surface);
   --color-surface-subtle: var(--color-surface-subtle);
@@ -53,6 +55,7 @@ html,
 body {
   background-color: var(--color-bg);
   color: var(--color-text);
+  font-family: var(--font-dm-sans), "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   min-height: 100%;
   overflow-x: hidden;
 }
@@ -97,6 +100,26 @@ body {
 :focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 2px;
+}
+
+/* Only endless loop allowed: calm live status indicator dot */
+.kb-live-dot {
+  animation: kb-live-dot 2s ease-in-out infinite;
+}
+
+@keyframes kb-live-dot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.38;
+  }
+}
+
+/* Progress bar width transition (no transition-all) */
+.kb-progress-fill {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: left center;
 }
 
 /* Purposeful subtle motion primitives */
@@ -189,6 +212,7 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .kb-live-dot,
   .word-fade-up,
   .num-slide-up,
   .num-slide-down,

@@ -48,6 +48,7 @@ from shared.contracts import (
     WsBallEvent,
     WsChatMessageEvent,
     WsErrorEvent,
+    WsReplayCompleteEvent,
 )
 
 logging.basicConfig(
@@ -804,6 +805,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                             continue
                         last_sent_seq = ev_seq
                     await websocket.send_json(event)
+
+                # Signal end of replay/buffer drain so clients only animate
+                # and trigger alerts for genuine live events arriving afterward.
+                replay_done = WsReplayCompleteEvent(
+                    type="replay_complete",
+                    match_id=match_id,
+                    last_seq=last_sent_seq,
+                )
+                await websocket.send_json(replay_done.model_dump())
 
                 # Step 5: Stream live events + watch client disconnect / frame size
                 async def _recv_guard() -> None:

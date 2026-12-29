@@ -11,6 +11,7 @@ import {
   buildWsUrl,
   computeReconnectDelayMs,
   createEmptyMatchCursor,
+  isLivePostReplayBall,
   mergeBallIntoFeed,
 } from "./socketState";
 import type {
@@ -33,6 +34,7 @@ export interface UseMatchSocketOptions {
 export interface UseMatchSocketState {
   scoreboard: Scoreboard | null;
   balls: Ball[];
+  liveBallSeqs: Set<number>;
   chatMessages: ChatMessage[];
   leaderboard: LeaderboardEntry[];
   inningsSummaries: WsInningsSummaryEvent[];
@@ -52,6 +54,7 @@ export function useMatchSocket({
 }: UseMatchSocketOptions): UseMatchSocketState {
   const [scoreboard, setScoreboard] = useState<Scoreboard | null>(null);
   const [balls, setBalls] = useState<Ball[]>([]);
+  const [liveBallSeqs, setLiveBallSeqs] = useState<Set<number>>(() => new Set());
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [inningsSummaries, setInningsSummaries] = useState<WsInningsSummaryEvent[]>([]);
@@ -64,6 +67,7 @@ export function useMatchSocket({
   const seenSeqRef = useRef<Set<number>>(new Set());
   const seenChatIdsRef = useRef<Set<number>>(new Set());
   const lastSeqRef = useRef<number>(0);
+  const replayCompleteRef = useRef<boolean>(false);
   const scoreboardRef = useRef<Scoreboard | null>(null);
   const ballsRef = useRef<Ball[]>([]);
   const onWicketRef = useRef(onWicket);
@@ -106,8 +110,19 @@ export function useMatchSocket({
       setLastSeq(merged.lastSeq);
       persist(merged.lastSeq, merged.scoreboard, merged.balls);
 
-      if (isLivePush && ball.is_wicket && onWicketRef.current) {
-        onWicketRef.current(ball);
+      if (isLivePostReplayBall(isLivePush, merged.inserted)) {
+        setLiveBallSeqs((prev) => {
+          const next = new Set(prev);
+          next.add(ball.seq);
+          if (next.size > 30) {
+            const oldest = next.values().next().value;
+            if (typeof oldest === "number") next.delete(oldest);
+          }
+          return next;
+        });
+        if (ball.is_wicket && onWicketRef.current) {
+          onWicketRef.current(ball);
+        }
       }
       return true;
     },
@@ -129,10 +144,12 @@ export function useMatchSocket({
     seenSeqRef.current = emptyCursor.seenSeq;
     seenChatIdsRef.current = new Set();
     lastSeqRef.current = emptyCursor.lastSeq;
+    replayCompleteRef.current = false;
     scoreboardRef.current = emptyCursor.scoreboard;
     ballsRef.current = emptyCursor.balls;
     setLastSeq(0);
     setBalls([]);
+    setLiveBallSeqs(new Set());
     setScoreboard(null);
     setChatMessages([]);
     setInningsSummaries([]);
@@ -267,6 +284,13 @@ export function useMatchSocket({
 
     const handleEvent = (event: WsEvent) => {
       switch (event.type) {
+        case "replay_complete": {
+          replayCompleteRef.current = true;
+          const nextSeq = Math.max(lastSeqRef.current, event.last_seq || 0);
+          lastSeqRef.current = nextSeq;
+          setLastSeq(nextSeq);
+          break;
+        }
         case "ball": {
           const {
             type: _type,
@@ -274,9 +298,7 @@ export function useMatchSocket({
             ...ballData
           } = event;
           void _type;
-          const isNewLiveBall =
-            event.seq > Math.max(0, lastSeqRef.current);
-          mergeBall(ballData, isNewLiveBall, nextScoreboard);
+          mergeBall(ballData, replayCompleteRef.current, nextScoreboard);
           break;
         }
         case "commentary_update": {
@@ -346,6 +368,9 @@ export function useMatchSocket({
         return;
       }
 
+      // Reset replay gate on every connection/reconnection attempt
+      replayCompleteRef.current = false;
+
       const since = Math.max(lastSeqRef.current, getLastSeqSync(matchId));
       const url = buildWsUrl(matchId, since);
 
@@ -359,6 +384,7 @@ export function useMatchSocket({
       socket.onopen = () => {
         if (disposed) return;
         retryAttempt = 0;
+        replayCompleteRef.current = false;
         setConnectionStatus("live");
       };
 
@@ -430,6 +456,7 @@ export function useMatchSocket({
   return {
     scoreboard,
     balls,
+    liveBallSeqs,
     chatMessages,
     leaderboard,
     inningsSummaries,

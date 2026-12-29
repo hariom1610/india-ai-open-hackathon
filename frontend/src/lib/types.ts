@@ -293,6 +293,12 @@ export interface WsMatchSwitchEvent {
   reason?: string | null;
 }
 
+export interface WsReplayCompleteEvent {
+  type: "replay_complete";
+  match_id: string;
+  last_seq: number;
+}
+
 export interface WsErrorEvent {
   type: "error";
   code: string;
@@ -307,6 +313,7 @@ export type WsEvent =
   | WsChatMessageEvent
   | WsScoreboardEvent
   | WsMatchSwitchEvent
+  | WsReplayCompleteEvent
   | WsErrorEvent;
 
 export type ConnectionStatus = "live" | "reconnecting" | "offline";

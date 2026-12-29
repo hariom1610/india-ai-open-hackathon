@@ -395,6 +395,14 @@ class WsMatchSwitchEvent(BaseModel):
     reason: str | None = None
 
 
+class WsReplayCompleteEvent(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["replay_complete"] = "replay_complete"
+    match_id: str
+    last_seq: int = Field(ge=0, default=0)
+
+
 class WsErrorEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -412,6 +420,7 @@ WsEvent = Annotated[
         WsChatMessageEvent,
         WsScoreboardEvent,
         WsMatchSwitchEvent,
+        WsReplayCompleteEvent,
         WsErrorEvent,
     ],
     Field(discriminator="type"),

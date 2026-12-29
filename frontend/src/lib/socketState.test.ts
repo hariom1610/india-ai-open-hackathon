@@ -4,6 +4,7 @@ import {
   buildWsUrl,
   computeReconnectDelayMs,
   createEmptyMatchCursor,
+  isLivePostReplayBall,
   mergeBallIntoFeed,
 } from "./socketState.ts";
 import type { Ball } from "./types.ts";
@@ -90,4 +91,29 @@ test("match restart cursor reset accepts seq=1 on the new match ID without freez
   assert.equal(afterSwitch.inserted, true);
   assert.equal(afterSwitch.lastSeq, 1);
   assert.equal(afterSwitch.balls[0].match_id, "demo-run-2");
+});
+
+test("replay_complete gates ball animations and wicket alerts across reconnects", () => {
+  // Before replay_complete: even newly inserted balls (higher seq) must NOT animate or alert
+  assert.equal(isLivePostReplayBall(false, true), false);
+  assert.equal(isLivePostReplayBall(false, false), false);
+
+  // After replay_complete: only newly inserted balls animate and alert
+  assert.equal(isLivePostReplayBall(true, true), true);
+  assert.equal(isLivePostReplayBall(true, false), false);
+
+  // Simulate reconnect: replayComplete resets to false -> replayed wicket ball is suppressed
+  let replayComplete = true;
+  assert.equal(isLivePostReplayBall(replayComplete, true), true);
+  replayComplete = false; // reconnect
+  const replayedWicket = { ...makeBall(15, "demo", 0), is_wicket: true };
+  const merged = mergeBallIntoFeed([], new Set([14]), 14, null, replayedWicket);
+  assert.equal(merged.inserted, true);
+  assert.equal(isLivePostReplayBall(replayComplete, merged.inserted), false);
+
+  // Once replay_complete arrives on the new socket, subsequent ball animates & alerts
+  replayComplete = true;
+  const liveBall = { ...makeBall(16, "demo", 4) };
+  const mergedLive = mergeBallIntoFeed(merged.balls, merged.seenSeq, merged.lastSeq, null, liveBall);
+  assert.equal(isLivePostReplayBall(replayComplete, mergedLive.inserted), true);
 });

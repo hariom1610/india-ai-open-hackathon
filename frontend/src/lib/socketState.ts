@@ -84,3 +84,16 @@ export function createEmptyMatchCursor(): {
     scoreboard: null,
   };
 }
+
+/**
+ * Determine whether an incoming ball event should animate in the UI and
+ * trigger live alerts (e.g. Wicket toast/notification).
+ * Balls received before `replay_complete` on any connection are replayed
+ * and must NEVER animate or fire wicket alerts.
+ */
+export function isLivePostReplayBall(
+  replayComplete: boolean,
+  inserted: boolean
+): boolean {
+  return replayComplete && inserted;
+}

@@ -54,8 +54,15 @@ class BallSimulator:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._stop_events: dict[str, asyncio.Event] = {}
+        self._reset_events: dict[str, asyncio.Event] = {}
+        self._last_forced_at: dict[str, float] = {}
+        self._active_match_ids: dict[str, str] = {}
         self._emit_locks: dict[str, asyncio.Lock] = {}
         self._owner_id = f"api-{uuid.uuid4().hex[:12]}"
+
+    @staticmethod
+    def _base_match_id(match_id: str) -> str:
+        return match_id.split("-run-")[0]
 
     def _get_emit_lock(self, match_id: str) -> asyncio.Lock:
         lock = self._emit_locks.get(match_id)
@@ -70,41 +77,86 @@ class BallSimulator:
         task.add_done_callback(self._bg_tasks.discard)
 
     def is_running(self, match_id: str) -> bool:
-        task = self._tasks.get(match_id)
-        return task is not None and not task.done()
+        base_id = self._base_match_id(match_id)
+        for key, task in self._tasks.items():
+            if task.done():
+                continue
+            if (
+                key == match_id
+                or key == base_id
+                or self._active_match_ids.get(key) == match_id
+            ):
+                return True
+        return False
 
     async def is_running_shared(self, match_id: str) -> bool:
+        base_id = self._base_match_id(match_id)
         state = await self._hub.get_simulator_state(match_id)
-        if state == "paused":
+        base_state = (
+            await self._hub.get_simulator_state(base_id)
+            if base_id != match_id
+            else state
+        )
+        if state == "paused" or base_state == "paused":
             return False
-        if state == "running":
+        if state == "running" or base_state == "running":
             return True
         return self.is_running(match_id)
 
     async def start(self, match_id: str = "demo") -> bool:
+        base_id = self._base_match_id(match_id)
         await self._hub.set_simulator_state(match_id, "running")
+        if base_id != match_id:
+            await self._hub.set_simulator_state(base_id, "running")
         if self.is_running(match_id):
             return False
         stop_event = asyncio.Event()
+        reset_event = asyncio.Event()
         self._stop_events[match_id] = stop_event
-        task = asyncio.create_task(self._run_loop(match_id, stop_event))
+        self._reset_events[base_id] = reset_event
+        self._active_match_ids[match_id] = match_id
+        task = asyncio.create_task(self._run_loop(match_id, stop_event, reset_event))
         self._tasks[match_id] = task
         return True
 
     async def stop(self, match_id: str = "demo") -> bool:
+        base_id = self._base_match_id(match_id)
         prev_state = await self._hub.get_simulator_state(match_id)
+        prev_base_state = (
+            await self._hub.get_simulator_state(base_id)
+            if base_id != match_id
+            else prev_state
+        )
         await self._hub.set_simulator_state(match_id, "paused")
-        ev = self._stop_events.pop(match_id, None)
-        task = self._tasks.pop(match_id, None)
+        if base_id != match_id:
+            await self._hub.set_simulator_state(base_id, "paused")
+
+        keys_to_stop = [
+            key
+            for key in list(set(self._tasks.keys()) | set(self._stop_events.keys()))
+            if (
+                key == match_id
+                or key == base_id
+                or self._active_match_ids.get(key) == match_id
+            )
+        ]
+
         stopped_local = False
-        if ev is not None:
-            ev.set()
-            stopped_local = True
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            stopped_local = True
-        return stopped_local or prev_state == "running"
+        for key in keys_to_stop:
+            active_id = self._active_match_ids.pop(key, None)
+            if active_id and active_id not in (match_id, base_id):
+                await self._hub.set_simulator_state(active_id, "paused")
+            ev = self._stop_events.pop(key, None)
+            task = self._tasks.pop(key, None)
+            if ev is not None:
+                ev.set()
+                stopped_local = True
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                stopped_local = True
+
+        return stopped_local or prev_state == "running" or prev_base_state == "running"
 
     async def stop_all(self) -> None:
         for ev in self._stop_events.values():
@@ -126,10 +178,30 @@ class BallSimulator:
         match_id: str,
         forced_outcome: str | None = None,
     ) -> WsBallEvent | None:
-        """Emit one ball through the single locked path, rebuilding cursor from saved balls."""
+        """Emit one ball through the single locked path, rebuilding cursor from saved balls.
+
+        When `forced_outcome` is provided (admin instant delivery button), reserve priority
+        immediately BEFORE acquiring the lock so any racing automatic tick yields and the
+        forced outcome lands as the exact next ball.
+        """
+        base_id = self._base_match_id(match_id)
+        if forced_outcome is not None:
+            self._last_forced_at[base_id] = time.monotonic()
+            reset_ev = self._reset_events.get(base_id)
+            if reset_ev is not None:
+                reset_ev.set()
+
         emit_lock_key = f"lock:simulator:emit:{match_id}"
         emit_owner = f"{self._owner_id}-emit-{uuid.uuid4().hex[:6]}"
         async with self._get_emit_lock(match_id):
+            # If this is an automatic tick and an admin just triggered a forced delivery,
+            # yield immediately so the forced outcome lands on the exact next ball.
+            if forced_outcome is None:
+                last_forced = self._last_forced_at.get(base_id, 0.0)
+                min_gap = max(0.2, self._settings.simulator_interval_seconds) * 0.85
+                if last_forced > 0 and (time.monotonic() - last_forced) < min_gap:
+                    return None
+
             acquired = await self._hub.acquire_lock(emit_lock_key, emit_owner, ttl_ms=4000)
             if not acquired:
                 # Wait briefly and retry once so rapid admin clicks serialize cleanly
@@ -141,9 +213,12 @@ class BallSimulator:
                     return None
                 balls = await self._store.get_all_balls(match_id)
                 cursor = MatchSimCursor.from_balls(balls)
-                return await self._emit_from_cursor(
+                ev = await self._emit_from_cursor(
                     match, balls, cursor, forced_outcome=forced_outcome
                 )
+                if forced_outcome is not None:
+                    self._last_forced_at[base_id] = time.monotonic()
+                return ev
             finally:
                 if acquired:
                     await self._hub.release_lock(emit_lock_key, emit_owner)
@@ -417,18 +492,54 @@ class BallSimulator:
                 exc,
             )
 
-    async def _run_loop(self, match_id: str, stop_event: asyncio.Event) -> None:
+    async def _run_loop(
+        self,
+        match_id: str,
+        stop_event: asyncio.Event,
+        reset_event: asyncio.Event | None = None,
+    ) -> None:
         lock_key = f"lock:simulator:{match_id}"
         ttl_ms = max(4000, self._settings.simulator_lock_ttl_ms)
         interval = min(3.0, max(0.2, self._settings.simulator_interval_seconds))
         has_lock = False
         active_match_id = match_id
 
+        async def _sleep_or_interrupt(timeout_s: float) -> None:
+            if reset_event is None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    pass
+                return
+            stop_task = asyncio.create_task(stop_event.wait())
+            reset_task = asyncio.create_task(reset_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_task, reset_task},
+                    timeout=timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if reset_task in done and not stop_event.is_set():
+                    reset_event.clear()
+            except asyncio.CancelledError:
+                stop_task.cancel()
+                reset_task.cancel()
+                raise
+
         try:
             while not stop_event.is_set():
-                # Check shared running/paused state before acquiring or bowling
+                # Check shared running/paused state on BOTH original key and active run match ID
                 sim_state = await self._hub.get_simulator_state(match_id)
-                if sim_state == "paused":
+                active_state = (
+                    await self._hub.get_simulator_state(active_match_id)
+                    if active_match_id != match_id
+                    else sim_state
+                )
+                if sim_state == "paused" or active_state == "paused":
                     if has_lock:
                         await self._hub.release_lock(lock_key, self._owner_id)
                         has_lock = False
@@ -457,7 +568,13 @@ class BallSimulator:
                         continue
 
                 # Re-check shared pause state right before emitting
-                if (await self._hub.get_simulator_state(match_id)) == "paused":
+                sim_state = await self._hub.get_simulator_state(match_id)
+                active_state = (
+                    await self._hub.get_simulator_state(active_match_id)
+                    if active_match_id != match_id
+                    else sim_state
+                )
+                if sim_state == "paused" or active_state == "paused":
                     await self._hub.release_lock(lock_key, self._owner_id)
                     has_lock = False
                     continue
@@ -466,13 +583,12 @@ class BallSimulator:
                     ev = await self.emit_single_ball(active_match_id)
                     if ev is not None and ev.match_id != active_match_id:
                         active_match_id = ev.match_id
+                        self._active_match_ids[match_id] = active_match_id
+                        await self._hub.set_simulator_state(active_match_id, "running")
                 except Exception as exc:
                     logger.warning("Simulator tick error for %s: %s", active_match_id, exc)
 
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=interval)
-                except asyncio.TimeoutError:
-                    pass
+                await _sleep_or_interrupt(interval)
         except asyncio.CancelledError:
             raise
         finally:

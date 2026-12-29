@@ -131,7 +131,8 @@ def deterministic_ask_answer(question: str, stats: dict[str, Any]) -> AskRespons
     runs = stats.get("runs", 0)
     wickets = stats.get("wickets", 0)
     overs = stats.get("overs", "0.0")
-    rr = stats.get("run_rate", 0.0)
+    rr = float(stats.get("run_rate", 0.0))
+    rr_str = f"{rr:.2f}"
     inn = stats.get("innings", 1)
 
     if any(k in q for k in ("batting and bowling", "who is batting", "at the crease", "current batter", "current bowler")):
@@ -240,9 +241,9 @@ def deterministic_ask_answer(question: str, stats: dict[str, Any]) -> AskRespons
                 model_tier="deterministic",
             )
         need = max(0, target - runs)
-        rrr = stats.get("required_run_rate", 0.0)
+        rrr = float(stats.get("required_run_rate", 0.0))
         return AskResponse(
-            answer=f"Target is {target}. {batting} need {need} more runs at a required rate of {rrr}.",
+            answer=f"Target is {target}. {batting} need {need} more runs at a required rate of {rrr:.2f}.",
             grounded=True,
             model_tier="deterministic",
         )
@@ -250,11 +251,12 @@ def deterministic_ask_answer(question: str, stats: dict[str, Any]) -> AskRespons
     if any(k in q for k in ("score", "run rate", "crr", "over", "wicket", "status", "summary", "how is", "match")):
         target_part = ""
         if stats.get("target") is not None:
-            target_part = f" (target {stats['target']}, RRR {stats.get('required_run_rate', 0.0)})"
+            rrr = float(stats.get("required_run_rate", 0.0))
+            target_part = f" (target {stats['target']}, RRR {rrr:.2f})"
         return AskResponse(
             answer=(
                 f"Innings {inn}: {batting} are {runs}/{wickets} in {overs} overs "
-                f"(CRR {rr}){target_part}."
+                f"(CRR {rr_str}){target_part}."
             ),
             grounded=True,
             model_tier="deterministic",
@@ -264,7 +266,7 @@ def deterministic_ask_answer(question: str, stats: dict[str, Any]) -> AskRespons
     return AskResponse(
         answer=(
             f"I can only answer using verified live match stats. "
-            f"Current state (Innings {inn}): {batting} {runs}/{wickets} in {overs} overs (CRR {rr})."
+            f"Current state (Innings {inn}): {batting} {runs}/{wickets} in {overs} overs (CRR {rr_str})."
         ),
         grounded=False,
         model_tier="deterministic",
@@ -484,6 +486,31 @@ class AIService:
                 model_tier="deterministic",
             )
         if _is_out_of_scope(sanitized_q):
+            return deterministic_ask_answer(sanitized_q, stats_snapshot)
+
+        # Always answer factual live-state queries directly from the verified
+        # scoreboard snapshot so Ask the Match never drifts from the scoreboard
+        # (e.g. due to LLM misreading or hallucinating numbers).
+        q_lower = sanitized_q.lower()
+        if any(
+            k in q_lower
+            for k in (
+                "current score",
+                "run rate",
+                "crr",
+                "rrr",
+                "required rate",
+                "how many wickets",
+                "wickets have fallen",
+                "who is batting",
+                "who is bowling",
+                "at the crease",
+                "last six",
+                "last 6",
+                "last few",
+                "recent deliveries",
+            )
+        ):
             return deterministic_ask_answer(sanitized_q, stats_snapshot)
 
         compact_stats = json.dumps(stats_snapshot, separators=(",", ":"))
