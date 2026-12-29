@@ -61,12 +61,19 @@ export function LiveFeedTab({
                 className="kb-surface flex items-center justify-between rounded-2xl px-4 py-3"
               >
                 <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-ink">
-                    {batter.name}
+                  <p className="flex items-center gap-1 text-xs font-medium text-ink">
+                    <span className="truncate">{batter.name}</span>
                     {batter.on_strike && (
-                      <span className="ml-1 font-semibold text-primary" title="On strike">
-                        *
-                      </span>
+                      <>
+                        <span
+                          className="shrink-0 font-semibold text-primary"
+                          title="On strike"
+                          aria-hidden="true"
+                        >
+                          *
+                        </span>
+                        <span className="sr-only">(on strike)</span>
+                      </>
                     )}
                   </p>
                   <p className="text-[11px] text-muted tabular-nums">
@@ -271,12 +278,19 @@ export function LiveFeedTab({
                     className="flex items-center justify-between py-3 first:pt-0"
                   >
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-ink">
-                        {batter.name}
+                      <p className="flex items-center gap-1 text-sm font-medium text-ink">
+                        <span className="truncate">{batter.name}</span>
                         {batter.on_strike && (
-                          <span className="ml-1 font-semibold text-primary" title="On strike">
-                            *
-                          </span>
+                          <>
+                            <span
+                              className="shrink-0 font-semibold text-primary"
+                              title="On strike"
+                              aria-hidden="true"
+                            >
+                              *
+                            </span>
+                            <span className="sr-only">(on strike)</span>
+                          </>
                         )}
                       </p>
                       <p className="text-xs text-muted tabular-nums">

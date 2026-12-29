@@ -131,6 +131,15 @@ def format_ball_chip(ball: Ball) -> str:
     return str(ball.runs)
 
 
+def _runs_crossed(ball: Ball) -> int:
+    """Runs on which batters cross ends (determines strike rotation)."""
+    if ball.extra_type in ("wide", "noball"):
+        return ball.runs + max(0, ball.extras - 1)
+    if ball.extra_type in ("bye", "legbye"):
+        return ball.runs + ball.extras
+    return ball.runs
+
+
 def _compute_innings_totals(balls: list[Ball]) -> tuple[int, int, int]:
     """Return (total_runs, wickets, legal_balls) for a list of balls in one innings."""
     runs = 0
@@ -198,9 +207,31 @@ def compute_scoreboard(
                 unit = "run" if margin == 1 else "runs"
                 result = f"{bowling_team} won by {margin} {unit}"
 
-    # Batter stats (order of appearance, keep active batters first)
+    roster_batters = _get_roster(batting_team)[0]
+    roster_set = set(roster_batters)
+    use_roster = bool(active_balls) and all(b.batter in roster_set for b in active_balls)
+
+    # Batter stats (order of appearance, keep active batters at the crease)
     batter_map: dict[str, BatterStats] = {}
     out_batters: set[str] = set()
+    used_names: set[str] = set()
+    striker: str | None = roster_batters[0] if use_roster else None
+    non_striker: str | None = roster_batters[1] if use_roster else None
+    if use_roster:
+        used_names.add(roster_batters[0])
+        used_names.add(roster_batters[1])
+
+    def _next_roster_batter() -> str | None:
+        if not use_roster:
+            return None
+        for name in roster_batters:
+            if name not in used_names and name not in out_batters:
+                return name
+        return None
+
+    sim_runs = 0
+    sim_wickets = 0
+    sim_legal_balls = 0
     for b in active_balls:
         if b.batter not in batter_map:
             batter_map[b.batter] = BatterStats(name=b.batter)
@@ -212,15 +243,75 @@ def compute_scoreboard(
             st.fours += 1
         elif b.runs == 6:
             st.sixes += 1
+
+        # Keep crease state aligned with who actually faced this delivery
+        if striker is None:
+            striker = b.batter
+        elif b.batter == non_striker:
+            striker, non_striker = non_striker, striker
+        elif b.batter != striker:
+            striker = b.batter
+        used_names.add(b.batter)
+
+        sim_runs += b.runs + b.extras
+        if b.is_legal:
+            sim_legal_balls += 1
+
         if b.is_wicket:
             out_batters.add(b.batter)
+            sim_wickets = min(MAX_WICKETS_PER_INNINGS, sim_wickets + 1)
+            striker = None
+            target_reached = (
+                current_innings == 2
+                and target is not None
+                and sim_runs >= target
+            )
+            if (
+                sim_wickets < MAX_WICKETS_PER_INNINGS
+                and sim_legal_balls < MAX_OVERS_PER_INNINGS * 6
+                and not target_reached
+            ):
+                incoming = _next_roster_batter()
+                if incoming is not None:
+                    striker = incoming
+                    used_names.add(incoming)
+        elif _runs_crossed(b) % 2 == 1:
+            striker, non_striker = non_striker, striker
 
-    not_out_batters = [st for name, st in batter_map.items() if name not in out_batters]
+        if b.is_legal and sim_legal_balls % 6 == 0:
+            striker, non_striker = non_striker, striker
+
+    innings_ended = (
+        wickets >= MAX_WICKETS_PER_INNINGS
+        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+        or (current_innings == 2 and target is not None and runs >= target)
+    )
+
+    batters: list[BatterStats] = []
     if active_balls:
-        last_batter = active_balls[-1].batter
-        for st in not_out_batters:
-            st.on_strike = st.name == last_batter
-    batters = not_out_batters[-2:] if not_out_batters else list(batter_map.values())[-2:]
+        # Preserve appearance order for batters who have faced; append incoming batter with 0(0)
+        active_set = {
+            name
+            for name in (striker, non_striker)
+            if name is not None and name not in out_batters
+        }
+        for name, st in batter_map.items():
+            if name in active_set:
+                st.on_strike = (not innings_ended) and (name == striker)
+                batters.append(st)
+        for name in (striker, non_striker):
+            if name is not None and name not in out_batters and name not in batter_map:
+                batters.append(
+                    BatterStats(
+                        name=name,
+                        on_strike=(not innings_ended) and (name == striker),
+                    )
+                )
+        if not batters:
+            not_out_batters = [st for name, st in batter_map.items() if name not in out_batters]
+            batters = not_out_batters[-2:] if not_out_batters else list(batter_map.values())[-2:]
+            for st in batters:
+                st.on_strike = False
 
     # Current bowler stats
     bowler_stats: BowlerStats | None = None
@@ -493,7 +584,7 @@ class MatchSimCursor:
                 if cursor.next_batter_idx < 11:
                     cursor.striker_idx = cursor.next_batter_idx
                     cursor.next_batter_idx += 1
-            elif b.runs % 2 == 1:
+            elif _runs_crossed(b) % 2 == 1:
                 cursor.striker_idx, cursor.non_striker_idx = (
                     cursor.non_striker_idx,
                     cursor.striker_idx,
