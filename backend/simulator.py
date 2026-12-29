@@ -84,11 +84,13 @@ class BallSimulator:
         store: StoreProtocol,
         hub: RedisHub,
         ai_service: AIService,
+        ball_cache: Any | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._hub = hub
         self._ai = ai_service
+        self._ball_cache = ball_cache
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._stop_events: dict[str, asyncio.Event] = {}
@@ -260,6 +262,8 @@ class BallSimulator:
             )
             # Keep match ID forever ('demo'), advance game_no, preserve monotonic seq, prune old games
             advanced = await self._store.advance_match_game(match.id)
+            if self._ball_cache is not None:
+                self._ball_cache.invalidate(match.id)
             if advanced is None:
                 raise RuntimeError(f"Match '{match.id}' vanished while advancing game.")
             match = advanced
@@ -533,6 +537,8 @@ class BallSimulator:
         )
         if game_balls:
             await self._store.advance_match_game(match_id)
+            if self._ball_cache is not None:
+                self._ball_cache.invalidate(match_id)
         else:
             await self._store.update_match_state(match_id, "live", 1)
         logger.info("Recovered completed match '%s' back to live.", match_id)

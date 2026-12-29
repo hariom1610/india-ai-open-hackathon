@@ -18,8 +18,14 @@ from fastapi.responses import JSONResponse
 
 from backend.ai_service import AIService
 from backend.auth import AuthService, get_current_user, require_admin
+from backend.ball_cache import CurrentGameBallCache
 from backend.config import Settings, get_settings
-from backend.cricket import MAX_OVERS_PER_INNINGS, compute_match_stats, compute_scoreboard
+from backend.cricket import (
+    MAX_OVERS_PER_INNINGS,
+    IncrementalScoreboard,
+    compute_match_stats,
+    compute_scoreboard,
+)
 from backend.llm_limiter import LLMRateLimiter
 from backend.redis_hub import RedisHub
 from backend.simulator import BallSimulator, sanitize_public_leaderboard_entries
@@ -148,6 +154,37 @@ def resolve_client_ip(
     return peer_host or "unknown"
 
 
+async def _load_current_game_balls(
+    store: StoreProtocol,
+    ball_cache: CurrentGameBallCache,
+    match: Any,
+    *,
+    pre_query_last_seq: int | None = None,
+) -> tuple[list[Any], int]:
+    """Return (current_game_balls, observed_last_seq) using the in-memory ball cache."""
+    observed_last_seq = (
+        pre_query_last_seq
+        if pre_query_last_seq is not None
+        else await store.get_last_seq(match.id)
+    )
+    cached = ball_cache.get_current_game_balls(
+        match.id, match.current_game_no, observed_last_seq
+    )
+    if cached is not None:
+        return cached, observed_last_seq
+
+    version = ball_cache.get_version(match.id)
+    balls = await store.get_game_balls(match.id, match.current_game_no)
+    ball_cache.set_game_balls(
+        match.id,
+        match.current_game_no,
+        balls,
+        expected_version=version,
+        observed_last_seq=observed_last_seq,
+    )
+    return balls, observed_last_seq
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -171,6 +208,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "Multi-server mode (REQUIRE_SHARED_STORE=true) requires a reachable Redis server (REDIS_URL)."
             )
 
+        ball_cache = CurrentGameBallCache()
+        hub.set_cache_hooks(
+            on_event=ball_cache.apply_event,
+            on_invalidate=ball_cache.invalidate,
+        )
+
         limiter = LLMRateLimiter(
             small_model=settings.small_model_name,
             mid_model=settings.mid_model_name,
@@ -185,11 +228,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             store=store,
             hub=hub,
             ai_service=ai_service,
+            ball_cache=ball_cache,
         )
 
         app.state.settings = settings
         app.state.store = store
         app.state.hub = hub
+        app.state.ball_cache = ball_cache
         app.state.limiter = limiter
         app.state.ai_service = ai_service
         app.state.auth_service = auth_service
@@ -212,6 +257,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         finally:
             await simulator.stop_all()
             await hub.close()
+            ball_cache.clear()
             await store.close()
 
     app = FastAPI(
@@ -304,11 +350,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get("/api/matches/{match_id}/scoreboard", response_model=Scoreboard)
     async def get_match_scoreboard(match_id: str, request: Request) -> Scoreboard:
         store: StoreProtocol = request.app.state.store
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        balls = await store.get_game_balls(match_id, match.current_game_no)
-        last_seq = await store.get_last_seq(match_id)
+        balls, last_seq = await _load_current_game_balls(store, ball_cache, match)
         return compute_scoreboard(match, balls, last_seq_override=last_seq)
 
     @app.get("/api/matches/{match_id}/summaries")
@@ -353,7 +399,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 detail=f"Over must be between 0 and {MAX_OVERS_PER_INNINGS - 1}.",
             )
 
-        balls = await store.get_game_balls(match_id, match.current_game_no)
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
+        balls, _ = await _load_current_game_balls(store, ball_cache, match)
         scoreboard = compute_scoreboard(match, balls)
         if match.status == "completed" or scoreboard.status == "completed":
             raise HTTPException(
@@ -630,7 +677,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after_sec)},
             )
 
-        balls = await store.get_game_balls(match_id, match.current_game_no)
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
+        balls, _ = await _load_current_game_balls(store, ball_cache, match)
         stats = compute_match_stats(match, balls)
         res = await ai_service.ask_match(payload.question.strip(), stats)
         return AskResponse(answer=res.answer, grounded=res.grounded, model_tier=None)
@@ -734,6 +782,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         settings: Settings = websocket.app.state.settings
         store: StoreProtocol = websocket.app.state.store
         hub: RedisHub = websocket.app.state.hub
+        ball_cache: CurrentGameBallCache = websocket.app.state.ball_cache
 
         if not matchId or not _MATCH_ID_RE.match(matchId.strip()):
             err = WsErrorEvent(code="invalid_match_id", message="matchId must be 1-64 alphanumeric, dash, or underscore characters.")
@@ -805,16 +854,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 current_match = await store.get_match(match_id) or match
                 pre_query_last_seq = await store.get_last_seq(match_id)
 
-                async def _send_ball_from_record(
-                    ball: Any, game_balls: list[Any], match_obj: Any
-                ) -> None:
+                async def _send_ball_event(ball: Any, sb: Scoreboard) -> None:
                     nonlocal last_sent_seq
-                    game_match = match_obj.model_copy(
-                        update={"current_game_no": ball.game_no}
-                    )
-                    sb = compute_scoreboard(
-                        game_match, game_balls, last_seq_override=ball.seq
-                    )
                     ev = WsBallEvent(
                         type="ball",
                         match_id=match_id,
@@ -838,54 +879,105 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     await websocket.send_json(ev.model_dump())
                     last_sent_seq = max(last_sent_seq, ball.seq)
 
+                async def _replay_with_incremental_scoreboard(
+                    match_obj: Any,
+                    prefix_balls: list[Any],
+                    balls_to_send: list[Any],
+                ) -> None:
+                    trackers_by_game: dict[int, IncrementalScoreboard] = {}
+
+                    def _tracker_for(game_no: int) -> IncrementalScoreboard:
+                        tracker = trackers_by_game.get(game_no)
+                        if tracker is None:
+                            tracker = IncrementalScoreboard(match_obj, game_no=game_no)
+                            trackers_by_game[game_no] = tracker
+                        return tracker
+
+                    for b in prefix_balls:
+                        _tracker_for(b.game_no).apply_ball(b)
+                    for ball in balls_to_send:
+                        tracker = _tracker_for(ball.game_no)
+                        tracker.apply_ball(ball)
+                        sb = tracker.snapshot(last_seq_override=ball.seq)
+                        await _send_ball_event(ball, sb)
+
                 if since_seq == 0:
-                    replay_balls = await store.get_game_balls(
-                        match_id, current_match.current_game_no
+                    replay_balls, _ = await _load_current_game_balls(
+                        store,
+                        ball_cache,
+                        current_match,
+                        pre_query_last_seq=pre_query_last_seq,
                     )
-                    running_game_balls: list[Any] = []
+                    tracker = IncrementalScoreboard(
+                        current_match, game_no=current_match.current_game_no
+                    )
                     for ball in replay_balls:
-                        running_game_balls.append(ball)
-                        await _send_ball_from_record(
-                            ball, running_game_balls, current_match
+                        tracker.apply_ball(ball)
+                        await _send_ball_event(
+                            ball, tracker.snapshot(last_seq_override=ball.seq)
                         )
                     if not replay_balls:
                         last_sent_seq = max(last_sent_seq, pre_query_last_seq)
                 else:
-                    all_balls = await store.get_balls_since(match_id, 0)
-                    running_by_game: dict[int, list[Any]] = defaultdict(list)
-                    replay_balls = []
-                    for b in all_balls:
-                        if b.seq <= since_seq:
-                            running_by_game[b.game_no].append(b)
-                        else:
-                            replay_balls.append(b)
-                    for ball in replay_balls:
-                        running_by_game[ball.game_no].append(ball)
-                        await _send_ball_from_record(
-                            ball, running_by_game[ball.game_no], current_match
+                    covered = ball_cache.get_balls_since_if_covered(
+                        match_id,
+                        current_match.current_game_no,
+                        pre_query_last_seq,
+                        since_seq,
+                    )
+                    if covered is not None:
+                        prefix_balls, replay_balls = covered
+                    else:
+                        version = ball_cache.get_version(match_id)
+                        all_balls = await store.get_balls_since(match_id, 0)
+                        ball_cache.set_game_balls(
+                            match_id,
+                            current_match.current_game_no,
+                            all_balls,
+                            expected_version=version,
+                            observed_last_seq=pre_query_last_seq,
                         )
+                        prefix_balls = []
+                        replay_balls = []
+                        for b in all_balls:
+                            if b.seq <= since_seq:
+                                prefix_balls.append(b)
+                            else:
+                                replay_balls.append(b)
+                    await _replay_with_incremental_scoreboard(
+                        current_match, prefix_balls, replay_balls
+                    )
 
-                async def _resync_from_store() -> None:
+                async def _resync_from_store(reason: str = "") -> None:
+                    if reason == "redis_reconnected":
+                        ball_cache.invalidate(match_id)
                     resync_match = await store.get_match(match_id) or current_match
+                    version = ball_cache.get_version(match_id)
+                    resync_last_seq = await store.get_last_seq(match_id)
                     all_current = await store.get_balls_since(match_id, 0)
-                    by_game: dict[int, list[Any]] = defaultdict(list)
-                    missing = []
+                    ball_cache.set_game_balls(
+                        match_id,
+                        resync_match.current_game_no,
+                        all_current,
+                        expected_version=version,
+                        observed_last_seq=resync_last_seq,
+                    )
+                    prefix: list[Any] = []
+                    missing: list[Any] = []
                     for b in all_current:
                         if b.seq <= last_sent_seq:
-                            by_game[b.game_no].append(b)
+                            prefix.append(b)
                         else:
                             missing.append(b)
-                    for ball in missing:
-                        by_game[ball.game_no].append(ball)
-                        await _send_ball_from_record(
-                            ball, by_game[ball.game_no], resync_match
-                        )
+                    await _replay_with_incremental_scoreboard(
+                        resync_match, prefix, missing
+                    )
 
                 # Step 4: Drain buffered events with strict ball seq dedup
                 while not queue.empty():
                     event = queue.get_nowait()
                     if event.get("type") == "_resync":
-                        await _resync_from_store()
+                        await _resync_from_store(str(event.get("reason") or ""))
                         continue
                     if event.get("type") == "ball":
                         ev_seq = int(event.get("seq", 0))
@@ -926,7 +1018,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         while True:
                             event = await queue.get()
                             if event.get("type") == "_resync":
-                                await _resync_from_store()
+                                await _resync_from_store(str(event.get("reason") or ""))
                                 continue
                             if event.get("type") == "ball":
                                 ev_seq = int(event.get("seq", 0))

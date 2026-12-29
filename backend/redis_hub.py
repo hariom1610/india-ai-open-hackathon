@@ -12,6 +12,7 @@ import logging
 import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
+from dataclasses import dataclass, field
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -67,6 +68,19 @@ def channel_for_match(match_id: str) -> str:
     return f"match:{match_id}:events"
 
 
+@dataclass
+class _MatchFanout:
+    """Single Redis Pub/Sub subscription shared by all local subscribers of one match."""
+
+    match_id: str
+    channel: str
+    subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    pump_task: asyncio.Task[None] | None = None
+    needs_resync_on_connect: bool = False
+
+
 class RedisHub:
     """Async Redis wrapper with seamless in-memory fallback."""
 
@@ -83,13 +97,44 @@ class RedisHub:
         self._wall_clock_fn = wall_clock_fn
         self._monotonic_fn = monotonic_fn
 
-        # In-memory fallback state
+        # Optional local cache hooks (wired by main.py to CurrentGameBallCache)
+        self._on_event: Callable[[str, dict[str, Any]], None] | None = None
+        self._on_invalidate: Callable[[str], None] | None = None
+
+        # In-memory fallback & per-match Redis fanout state
         self._mem_lock = asyncio.Lock()
         self._mem_locks: dict[str, tuple[str, float]] = {}  # key -> (owner, expire_mono)
         self._mem_windows: dict[str, deque[float]] = {}
         self._mem_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._redis_fanouts: dict[str, _MatchFanout] = {}  # channel -> shared fanout
         self._mem_sim_states: dict[str, str] = {}
         self._mem_viewers: dict[str, dict[str, float]] = {}  # match_id -> {conn_id: expire_mono}
+
+    def set_cache_hooks(
+        self,
+        *,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_invalidate: Callable[[str], None] | None = None,
+    ) -> None:
+        """Register synchronous callbacks for live events and cache invalidation."""
+        self._on_event = on_event
+        self._on_invalidate = on_invalidate
+
+    def _notify_event(self, match_id: str, event: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(match_id, event)
+        except Exception as exc:
+            logger.warning("Cache on_event hook failed for %s: %s", match_id, exc)
+
+    def _notify_invalidate(self, match_id: str) -> None:
+        if self._on_invalidate is None:
+            return
+        try:
+            self._on_invalidate(match_id)
+        except Exception as exc:
+            logger.warning("Cache on_invalidate hook failed for %s: %s", match_id, exc)
 
     @property
     def is_redis_connected(self) -> bool:
@@ -133,6 +178,20 @@ class RedisHub:
             self._using_redis = False
 
     async def close(self) -> None:
+        async with self._mem_lock:
+            fanouts = list(self._redis_fanouts.values())
+            self._redis_fanouts.clear()
+        for fanout in fanouts:
+            self._notify_invalidate(fanout.match_id)
+            fanout.stop_event.set()
+            if fanout.pump_task is not None and not fanout.pump_task.done():
+                fanout.pump_task.cancel()
+        for fanout in fanouts:
+            if fanout.pump_task is not None:
+                try:
+                    await fanout.pump_task
+                except (asyncio.CancelledError, Exception):
+                    pass
         if self._client is not None:
             try:
                 await self._client.aclose()
@@ -366,106 +425,159 @@ class RedisHub:
             except asyncio.QueueFull:
                 pass
 
+    def _fanout_to_subscribers(
+        self, fanout: _MatchFanout, event: dict[str, Any]
+    ) -> None:
+        for q in list(fanout.subscribers):
+            self._enqueue_with_resync(q, event)
+
     async def publish_event(self, match_id: str, event: dict[str, Any]) -> None:
         channel = channel_for_match(match_id)
         if self._using_redis and self._client is not None:
             try:
                 payload = json.dumps(event, separators=(",", ":"))
                 await self._client.publish(channel, payload)
+                # When no local Redis fanout pump is active for this match, invalidate
+                # any cached balls so future readers reload fresh state from the store.
+                if channel not in self._redis_fanouts:
+                    self._notify_invalidate(match_id)
                 return
             except Exception as exc:
                 logger.warning("Redis publish error: %s; delivering in-memory.", exc)
+                self._notify_invalidate(match_id)
 
+        self._notify_event(match_id, event)
         async with self._mem_lock:
             subs = list(self._mem_subscribers.get(channel, ()))
         for q in subs:
             self._enqueue_with_resync(q, event)
 
+    def _start_redis_fanout(self, client: Any, fanout: _MatchFanout) -> None:
+        async def _pump() -> None:
+            backoff = 0.1
+            reconnect = False
+            pubsub: Any = None
+            try:
+                while not fanout.stop_event.is_set():
+                    try:
+                        pubsub = client.pubsub()
+                        await pubsub.subscribe(fanout.channel)
+                        should_resync = reconnect or fanout.needs_resync_on_connect
+                        fanout.needs_resync_on_connect = False
+                        if should_resync:
+                            self._notify_invalidate(fanout.match_id)
+                            self._fanout_to_subscribers(
+                                fanout,
+                                {"type": "_resync", "reason": "redis_reconnected"},
+                            )
+                        fanout.ready_event.set()
+                        backoff = 0.1
+                        while not fanout.stop_event.is_set():
+                            msg = await pubsub.get_message(
+                                ignore_subscribe_messages=True,
+                                timeout=0.5,
+                            )
+                            if msg and msg.get("type") == "message":
+                                raw = msg.get("data")
+                                if isinstance(raw, str):
+                                    try:
+                                        data = json.loads(raw)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(data, dict):
+                                        self._notify_event(fanout.match_id, data)
+                                        self._fanout_to_subscribers(fanout, data)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        reconnect = True
+                        fanout.ready_event.set()
+                        logger.warning(
+                            "Redis pubsub pump error on %s: %s; reconnecting in %.2fs",
+                            fanout.channel,
+                            exc,
+                            backoff,
+                        )
+                        if pubsub is not None:
+                            try:
+                                await pubsub.aclose()
+                            except Exception:
+                                pass
+                            pubsub = None
+                        try:
+                            await asyncio.wait_for(
+                                fanout.stop_event.wait(), timeout=backoff
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        backoff = min(2.0, backoff * 2.0)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.unsubscribe(fanout.channel)
+                    except Exception:
+                        pass
+                    try:
+                        await pubsub.aclose()
+                    except Exception:
+                        pass
+
+        fanout.pump_task = asyncio.create_task(_pump())
+
+    async def _release_redis_subscriber(
+        self, fanout: _MatchFanout, queue: asyncio.Queue[dict[str, Any]]
+    ) -> None:
+        stop_pump = False
+        async with self._mem_lock:
+            fanout.subscribers.discard(queue)
+            if not fanout.subscribers:
+                if self._redis_fanouts.get(fanout.channel) is fanout:
+                    del self._redis_fanouts[fanout.channel]
+                fanout.stop_event.set()
+                stop_pump = True
+        if stop_pump:
+            # We are no longer listening to Redis for this match; drop cached balls
+            # so a future client reloads authoritative commentary/state from store.
+            self._notify_invalidate(fanout.match_id)
+            if fanout.pump_task is not None:
+                fanout.pump_task.cancel()
+                try:
+                    await fanout.pump_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
     @asynccontextmanager
     async def subscribe(
         self, match_id: str, max_queue_size: int = 1024
     ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
-        """Subscribe immediately and buffer events into the yielded asyncio.Queue."""
+        """Subscribe immediately and buffer events into the yielded asyncio.Queue.
+
+        In Redis mode, shares a single Redis Pub/Sub subscription per match per server
+        and fans incoming messages out in memory to every local subscriber.
+        """
         channel = channel_for_match(match_id)
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
 
         if self._using_redis and self._client is not None:
-            stop_event = asyncio.Event()
-            ready_event = asyncio.Event()
+            client = self._client
+            async with self._mem_lock:
+                fanout = self._redis_fanouts.get(channel)
+                if fanout is None or fanout.stop_event.is_set():
+                    fanout = _MatchFanout(match_id=match_id, channel=channel)
+                    self._redis_fanouts[channel] = fanout
+                    fanout.subscribers.add(queue)
+                    self._start_redis_fanout(client, fanout)
+                else:
+                    fanout.subscribers.add(queue)
 
-            async def _pump() -> None:
-                backoff = 0.1
-                reconnect = False
-                pubsub: Any = None
+            try:
                 try:
-                    while not stop_event.is_set():
-                        try:
-                            pubsub = self._client.pubsub()
-                            await pubsub.subscribe(channel)
-                            if reconnect:
-                                self._enqueue_with_resync(
-                                    queue,
-                                    {"type": "_resync", "reason": "redis_reconnected"},
-                                )
-                            ready_event.set()
-                            backoff = 0.1
-                            while not stop_event.is_set():
-                                msg = await pubsub.get_message(
-                                    ignore_subscribe_messages=True,
-                                    timeout=0.5,
-                                )
-                                if msg and msg.get("type") == "message":
-                                    raw = msg.get("data")
-                                    if isinstance(raw, str):
-                                        try:
-                                            data = json.loads(raw)
-                                            self._enqueue_with_resync(queue, data)
-                                        except json.JSONDecodeError:
-                                            pass
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            reconnect = True
-                            ready_event.set()
-                            logger.warning(
-                                "Redis pubsub pump error on %s: %s; reconnecting in %.2fs",
-                                channel,
-                                exc,
-                                backoff,
-                            )
-                            if pubsub is not None:
-                                try:
-                                    await pubsub.aclose()
-                                except Exception:
-                                    pass
-                                pubsub = None
-                            try:
-                                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                            except asyncio.TimeoutError:
-                                pass
-                            backoff = min(2.0, backoff * 2.0)
-                finally:
-                    if pubsub is not None:
-                        try:
-                            await pubsub.unsubscribe(channel)
-                            await pubsub.aclose()
-                        except Exception:
-                            pass
-
-            pump_task = asyncio.create_task(_pump())
-            try:
-                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
-            try:
+                    await asyncio.wait_for(fanout.ready_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    fanout.needs_resync_on_connect = True
                 yield queue
             finally:
-                stop_event.set()
-                pump_task.cancel()
-                try:
-                    await pump_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                await self._release_redis_subscriber(fanout, queue)
             return
 
         # In-memory subscription

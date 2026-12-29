@@ -154,88 +154,84 @@ def _compute_innings_totals(balls: list[Ball]) -> tuple[int, int, int]:
     return runs, min(wickets, MAX_WICKETS_PER_INNINGS), legal_balls
 
 
-def compute_scoreboard(
-    match: Match,
-    balls: list[Ball],
-    last_seq_override: int | None = None,
-) -> Scoreboard:
-    """Compute exact scoreboard strictly from the current game's balls."""
-    target_game_no = match.current_game_no
-    game_balls = [b for b in balls if b.game_no == target_game_no]
+class _InningsScoreState:
+    """Mutable O(1)-amortized accumulator for one innings' scoreboard state."""
 
-    innings_1_balls = [b for b in game_balls if b.innings == 1]
-    innings_2_balls = [b for b in game_balls if b.innings == 2]
+    def __init__(self, innings: InningsNumber, batting_team: str) -> None:
+        self.innings = innings
+        self.roster_batters = _get_roster(batting_team)[0]
+        self.roster_set = set(self.roster_batters)
+        self.reset(use_roster=True)
 
-    current_innings: InningsNumber = match.current_innings
-    if game_balls:
-        current_innings = game_balls[-1].innings
+    def reset(self, *, use_roster: bool) -> None:
+        self.runs = 0
+        self.raw_wickets = 0
+        self.legal_balls = 0
+        self.max_over_started = -1
+        self.has_balls = False
+        self.use_roster = use_roster
+        self.batter_map: dict[str, BatterStats] = {}
+        self.batter_order: dict[str, int] = {}
+        self.out_batters: set[str] = set()
+        self.used_names: set[str] = set()
+        self.striker: str | None = None
+        self.non_striker: str | None = None
+        self.next_roster_pos = 0
+        self.bowler_map: dict[str, list[int]] = {}
+        self.last_bowler: str | None = None
+        self._roster_initialized = False
+        self._history_while_roster: list[Ball] = []
 
-    batting_team = match.team_a if current_innings == 1 else match.team_b
-    bowling_team = match.team_b if current_innings == 1 else match.team_a
+    @property
+    def wickets(self) -> int:
+        return min(self.raw_wickets, MAX_WICKETS_PER_INNINGS)
 
-    active_balls = innings_1_balls if current_innings == 1 else innings_2_balls
-    runs, wickets, legal_balls = _compute_innings_totals(active_balls)
-    overs_str = format_overs(legal_balls)
-    run_rate = compute_run_rate(runs, legal_balls)
-
-    target: int | None = None
-    required_run_rate: float | None = None
-    status = match.status
-    result: str | None = None
-    if current_innings == 2 and innings_1_balls:
-        inn1_runs, _, _ = _compute_innings_totals(innings_1_balls)
-        target = inn1_runs + 1
-        remaining_balls = max(0, (MAX_OVERS_PER_INNINGS * 6) - legal_balls)
-        runs_needed = max(0, target - runs)
-        if remaining_balls > 0:
-            required_run_rate = round(runs_needed / (remaining_balls / 6.0), 2)
-        else:
-            required_run_rate = 0.0
-
-        # Determine match completion and result
-        if runs >= target:
-            status = "completed"
-            wkts_left = max(0, MAX_WICKETS_PER_INNINGS - wickets)
-            unit = "wicket" if wkts_left == 1 else "wickets"
-            result = f"{batting_team} won by {wkts_left} {unit}"
-        elif wickets >= MAX_WICKETS_PER_INNINGS or legal_balls >= MAX_OVERS_PER_INNINGS * 6:
-            status = "completed"
-            if runs == inn1_runs:
-                result = "Match tied"
-            else:
-                margin = inn1_runs - runs
-                unit = "run" if margin == 1 else "runs"
-                result = f"{bowling_team} won by {margin} {unit}"
-
-    roster_batters = _get_roster(batting_team)[0]
-    roster_set = set(roster_batters)
-    use_roster = bool(active_balls) and all(b.batter in roster_set for b in active_balls)
-
-    # Batter stats (order of appearance, keep active batters at the crease)
-    batter_map: dict[str, BatterStats] = {}
-    out_batters: set[str] = set()
-    used_names: set[str] = set()
-    striker: str | None = roster_batters[0] if use_roster else None
-    non_striker: str | None = roster_batters[1] if use_roster else None
-    if use_roster:
-        used_names.add(roster_batters[0])
-        used_names.add(roster_batters[1])
-
-    def _next_roster_batter() -> str | None:
-        if not use_roster:
+    def _next_roster_batter(self) -> str | None:
+        if not self.use_roster:
             return None
-        for name in roster_batters:
-            if name not in used_names and name not in out_batters:
-                return name
+        while self.next_roster_pos < len(self.roster_batters):
+            candidate = self.roster_batters[self.next_roster_pos]
+            self.next_roster_pos += 1
+            if candidate not in self.used_names and candidate not in self.out_batters:
+                return candidate
         return None
 
-    sim_runs = 0
-    sim_wickets = 0
-    sim_legal_balls = 0
-    for b in active_balls:
-        if b.batter not in batter_map:
-            batter_map[b.batter] = BatterStats(name=b.batter)
-        st = batter_map[b.batter]
+    def apply_ball(self, b: Ball, *, target: int | None) -> None:
+        if self.use_roster:
+            if b.batter not in self.roster_set:
+                # Match compute_scoreboard: if any ball uses a non-roster batter,
+                # replay this innings without assuming opening roster names.
+                history = self._history_while_roster
+                history.append(b)
+                self.reset(use_roster=False)
+                for hb in history:
+                    self._apply_ball_core(hb, target=target)
+                return
+            self._history_while_roster.append(b)
+            if not self._roster_initialized:
+                self._roster_initialized = True
+                if len(self.roster_batters) >= 1:
+                    self.striker = self.roster_batters[0]
+                    self.used_names.add(self.roster_batters[0])
+                if len(self.roster_batters) >= 2:
+                    self.non_striker = self.roster_batters[1]
+                    self.used_names.add(self.roster_batters[1])
+
+        self._apply_ball_core(b, target=target)
+
+    def _apply_ball_core(self, b: Ball, *, target: int | None) -> None:
+        self.has_balls = True
+        self.runs += b.runs + b.extras
+        if b.is_legal:
+            self.legal_balls += 1
+        if b.over_num > self.max_over_started:
+            self.max_over_started = b.over_num
+
+        st = self.batter_map.get(b.batter)
+        if st is None:
+            st = BatterStats(name=b.batter)
+            self.batter_map[b.batter] = st
+            self.batter_order[b.batter] = len(self.batter_order)
         st.runs += b.runs
         if b.extra_type != "wide":
             st.balls += 1
@@ -245,168 +241,264 @@ def compute_scoreboard(
             st.sixes += 1
 
         # Keep crease state aligned with who actually faced this delivery
-        if striker is None:
-            striker = b.batter
-        elif b.batter == non_striker:
-            striker, non_striker = non_striker, striker
-        elif b.batter != striker:
-            striker = b.batter
-        used_names.add(b.batter)
-
-        sim_runs += b.runs + b.extras
-        if b.is_legal:
-            sim_legal_balls += 1
+        if self.striker is None:
+            self.striker = b.batter
+        elif b.batter == self.non_striker:
+            self.striker, self.non_striker = self.non_striker, self.striker
+        elif b.batter != self.striker:
+            self.striker = b.batter
+        self.used_names.add(b.batter)
 
         if b.is_wicket:
-            out_batters.add(b.batter)
-            sim_wickets = min(MAX_WICKETS_PER_INNINGS, sim_wickets + 1)
-            striker = None
+            self.out_batters.add(b.batter)
+            self.raw_wickets += 1
+            self.striker = None
             target_reached = (
-                current_innings == 2
+                self.innings == 2
                 and target is not None
-                and sim_runs >= target
+                and self.runs >= target
             )
             if (
-                sim_wickets < MAX_WICKETS_PER_INNINGS
-                and sim_legal_balls < MAX_OVERS_PER_INNINGS * 6
+                self.wickets < MAX_WICKETS_PER_INNINGS
+                and self.legal_balls < MAX_OVERS_PER_INNINGS * 6
                 and not target_reached
             ):
-                incoming = _next_roster_batter()
+                incoming = self._next_roster_batter()
                 if incoming is not None:
-                    striker = incoming
-                    used_names.add(incoming)
+                    self.striker = incoming
+                    self.used_names.add(incoming)
         elif _runs_crossed(b) % 2 == 1:
-            striker, non_striker = non_striker, striker
+            self.striker, self.non_striker = self.non_striker, self.striker
 
-        if b.is_legal and sim_legal_balls % 6 == 0:
-            striker, non_striker = non_striker, striker
+        if b.is_legal and self.legal_balls % 6 == 0:
+            self.striker, self.non_striker = self.non_striker, self.striker
 
-    innings_ended = (
-        wickets >= MAX_WICKETS_PER_INNINGS
-        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
-        or (current_innings == 2 and target is not None and runs >= target)
-    )
+        bw = self.bowler_map.get(b.bowler)
+        if bw is None:
+            bw = [0, 0, 0]
+            self.bowler_map[b.bowler] = bw
+        if b.is_legal:
+            bw[0] += 1
+        if b.extra_type not in ("bye", "legbye", "penalty"):
+            bw[1] += b.runs + b.extras
+        if b.is_wicket and b.wicket_type != "run out":
+            bw[2] += 1
+        self.last_bowler = b.bowler
 
-    batters: list[BatterStats] = []
-    if active_balls:
-        # Preserve appearance order for batters who have faced; append incoming batter with 0(0)
-        active_set = {
-            name
-            for name in (striker, non_striker)
-            if name is not None and name not in out_batters
+
+class IncrementalScoreboard:
+    """Incrementally maintains a match scoreboard in O(1) per ball (O(N) replay)."""
+
+    def __init__(self, match: Match, *, game_no: int | None = None) -> None:
+        self._match = match
+        self._game_no = match.current_game_no if game_no is None else int(game_no)
+        self._current_innings: InningsNumber = match.current_innings
+        self._max_seq = 0
+        self._innings_state: dict[InningsNumber, _InningsScoreState] = {
+            1: _InningsScoreState(1, match.team_a),
+            2: _InningsScoreState(2, match.team_b),
         }
-        for name, st in batter_map.items():
-            if name in active_set:
-                st.on_strike = (not innings_ended) and (name == striker)
-                batters.append(st)
-        for name in (striker, non_striker):
-            if name is not None and name not in out_batters and name not in batter_map:
-                batters.append(
-                    BatterStats(
-                        name=name,
-                        on_strike=(not innings_ended) and (name == striker),
-                    )
-                )
-        if not batters:
-            not_out_batters = [st for name, st in batter_map.items() if name not in out_batters]
-            batters = not_out_batters[-2:] if not_out_batters else list(batter_map.values())[-2:]
-            for st in batters:
-                st.on_strike = False
 
-    # Current bowler stats
-    bowler_stats: BowlerStats | None = None
-    if active_balls:
-        current_bowler = active_balls[-1].bowler
-        b_legal = 0
-        b_runs = 0
-        b_wkts = 0
-        for b in active_balls:
-            if b.bowler != current_bowler:
-                continue
-            if b.is_legal:
-                b_legal += 1
-            if b.extra_type not in ("bye", "legbye", "penalty"):
-                b_runs += b.runs + b.extras
-            if b.is_wicket and b.wicket_type != "run out":
-                b_wkts += 1
-        bowler_stats = BowlerStats(
-            name=current_bowler,
-            overs=format_overs(b_legal),
-            runs=b_runs,
-            wickets=b_wkts,
+    def apply_ball(self, ball: Ball) -> None:
+        if ball.game_no != self._game_no:
+            return
+        self._current_innings = ball.innings
+        if ball.seq > self._max_seq:
+            self._max_seq = ball.seq
+        target: int | None = None
+        if ball.innings == 2:
+            inn1 = self._innings_state[1]
+            if inn1.has_balls:
+                target = inn1.runs + 1
+        self._innings_state[ball.innings].apply_ball(ball, target=target)
+
+    def snapshot(self, last_seq_override: int | None = None) -> Scoreboard:
+        current_innings = self._current_innings
+        batting_team = self._match.team_a if current_innings == 1 else self._match.team_b
+        bowling_team = self._match.team_b if current_innings == 1 else self._match.team_a
+
+        inn1 = self._innings_state[1]
+        active = self._innings_state[current_innings]
+        runs = active.runs
+        wickets = active.wickets
+        legal_balls = active.legal_balls
+        overs_str = format_overs(legal_balls)
+        run_rate = compute_run_rate(runs, legal_balls)
+
+        target: int | None = None
+        required_run_rate: float | None = None
+        status = self._match.status
+        result: str | None = None
+        if current_innings == 2 and inn1.has_balls:
+            inn1_runs = inn1.runs
+            target = inn1_runs + 1
+            remaining_balls = max(0, (MAX_OVERS_PER_INNINGS * 6) - legal_balls)
+            runs_needed = max(0, target - runs)
+            if remaining_balls > 0:
+                required_run_rate = round(runs_needed / (remaining_balls / 6.0), 2)
+            else:
+                required_run_rate = 0.0
+
+            if runs >= target:
+                status = "completed"
+                wkts_left = max(0, MAX_WICKETS_PER_INNINGS - wickets)
+                unit = "wicket" if wkts_left == 1 else "wickets"
+                result = f"{batting_team} won by {wkts_left} {unit}"
+            elif wickets >= MAX_WICKETS_PER_INNINGS or legal_balls >= MAX_OVERS_PER_INNINGS * 6:
+                status = "completed"
+                if runs == inn1_runs:
+                    result = "Match tied"
+                else:
+                    margin = inn1_runs - runs
+                    unit = "run" if margin == 1 else "runs"
+                    result = f"{bowling_team} won by {margin} {unit}"
+
+        innings_ended = (
+            wickets >= MAX_WICKETS_PER_INNINGS
+            or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+            or (current_innings == 2 and target is not None and runs >= target)
         )
 
-    last_seq = max(
-        max((b.seq for b in game_balls), default=0),
-        last_seq_override or 0,
-    )
+        batters: list[BatterStats] = []
+        if active.has_balls:
+            active_set = {
+                name
+                for name in (active.striker, active.non_striker)
+                if name is not None and name not in active.out_batters
+            }
+            seen_active = sorted(
+                (name for name in active_set if name in active.batter_map),
+                key=lambda n: active.batter_order[n],
+            )
+            for name in seen_active:
+                st = active.batter_map[name]
+                batters.append(
+                    st.model_copy(
+                        update={"on_strike": (not innings_ended) and (name == active.striker)}
+                    )
+                )
+            for name in (active.striker, active.non_striker):
+                if (
+                    name is not None
+                    and name not in active.out_batters
+                    and name not in active.batter_map
+                ):
+                    batters.append(
+                        BatterStats(
+                            name=name,
+                            on_strike=(not innings_ended) and (name == active.striker),
+                        )
+                    )
+            if not batters:
+                not_out_batters = [
+                    st
+                    for name, st in active.batter_map.items()
+                    if name not in active.out_batters
+                ]
+                raw_tail = (
+                    not_out_batters[-2:]
+                    if not_out_batters
+                    else list(active.batter_map.values())[-2:]
+                )
+                batters = [st.model_copy(update={"on_strike": False}) for st in raw_tail]
 
-    # Server-authoritative prediction open/lock state:
-    # Locks on the FIRST delivery of an over (including wide/no-ball).
-    # Closes after the last over (MAX_OVERS_PER_INNINGS - 1) of an innings has started.
-    predictions_open = True
-    open_prediction_innings: InningsNumber | None = current_innings
-    open_prediction_over: int | None = 0
+        bowler_stats: BowlerStats | None = None
+        if active.has_balls and active.last_bowler is not None:
+            bw = active.bowler_map[active.last_bowler]
+            bowler_stats = BowlerStats(
+                name=active.last_bowler,
+                overs=format_overs(bw[0]),
+                runs=bw[1],
+                wickets=bw[2],
+            )
 
-    if status == "completed":
-        predictions_open = False
-        open_prediction_innings = None
-        open_prediction_over = None
-    elif current_innings == 2 and (
-        wickets >= MAX_WICKETS_PER_INNINGS
-        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
-    ):
-        predictions_open = False
-        open_prediction_innings = None
-        open_prediction_over = None
-    elif current_innings == 1 and (
-        wickets >= MAX_WICKETS_PER_INNINGS
-        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
-    ):
-        open_prediction_innings = 2
-        open_prediction_over = 0
-    elif not active_balls:
-        open_prediction_innings = current_innings
-        open_prediction_over = 0
-    else:
-        max_over_started = max(b.over_num for b in active_balls)
-        next_over = max_over_started + 1
-        if next_over < MAX_OVERS_PER_INNINGS:
-            open_prediction_innings = current_innings
-            open_prediction_over = next_over
-        elif current_innings == 1:
-            # No more overs in innings 1 -> open innings 2 over 0
-            open_prediction_innings = 2
-            open_prediction_over = 0
-        else:
+        last_seq = max(self._max_seq, last_seq_override or 0)
+
+        # Server-authoritative prediction open/lock state:
+        # Locks on the FIRST delivery of an over (including wide/no-ball).
+        # Closes after the last over (MAX_OVERS_PER_INNINGS - 1) of an innings has started.
+        predictions_open = True
+        open_prediction_innings: InningsNumber | None = current_innings
+        open_prediction_over: int | None = 0
+
+        if status == "completed":
             predictions_open = False
             open_prediction_innings = None
             open_prediction_over = None
+        elif current_innings == 2 and (
+            wickets >= MAX_WICKETS_PER_INNINGS
+            or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+        ):
+            predictions_open = False
+            open_prediction_innings = None
+            open_prediction_over = None
+        elif current_innings == 1 and (
+            wickets >= MAX_WICKETS_PER_INNINGS
+            or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+        ):
+            open_prediction_innings = 2
+            open_prediction_over = 0
+        elif not active.has_balls:
+            open_prediction_innings = current_innings
+            open_prediction_over = 0
+        else:
+            next_over = active.max_over_started + 1
+            if next_over < MAX_OVERS_PER_INNINGS:
+                open_prediction_innings = current_innings
+                open_prediction_over = next_over
+            elif current_innings == 1:
+                open_prediction_innings = 2
+                open_prediction_over = 0
+            else:
+                predictions_open = False
+                open_prediction_innings = None
+                open_prediction_over = None
 
-    return Scoreboard(
-        match_id=match.id,
-        game_no=target_game_no,
-        team_a=match.team_a,
-        team_b=match.team_b,
-        batting_team=batting_team,
-        bowling_team=bowling_team,
-        innings=current_innings,
-        runs=runs,
-        wickets=wickets,
-        overs=overs_str,
-        legal_balls=legal_balls,
-        run_rate=run_rate,
-        target=target,
-        required_run_rate=required_run_rate,
-        status=status,
-        result=result,
-        predictions_open=predictions_open,
-        open_prediction_innings=open_prediction_innings,
-        open_prediction_over=open_prediction_over,
-        last_seq=last_seq,
-        batters=batters,
-        bowler=bowler_stats,
-    )
+        return Scoreboard(
+            match_id=self._match.id,
+            game_no=self._game_no,
+            team_a=self._match.team_a,
+            team_b=self._match.team_b,
+            batting_team=batting_team,
+            bowling_team=bowling_team,
+            innings=current_innings,
+            runs=runs,
+            wickets=wickets,
+            overs=overs_str,
+            legal_balls=legal_balls,
+            run_rate=run_rate,
+            target=target,
+            required_run_rate=required_run_rate,
+            status=status,
+            result=result,
+            predictions_open=predictions_open,
+            open_prediction_innings=open_prediction_innings,
+            open_prediction_over=open_prediction_over,
+            last_seq=last_seq,
+            batters=batters,
+            bowler=bowler_stats,
+        )
+
+
+def compute_scoreboard(
+    match: Match,
+    balls: list[Ball],
+    last_seq_override: int | None = None,
+) -> Scoreboard:
+    """Compute exact scoreboard strictly from the current game's balls."""
+    target_game_no = match.current_game_no
+    game_balls = [b for b in balls if b.game_no == target_game_no]
+    tracker = IncrementalScoreboard(match, game_no=target_game_no)
+    # Apply innings 1 before innings 2 so target is finalized even for unsorted inputs.
+    for b in game_balls:
+        if b.innings == 1:
+            tracker.apply_ball(b)
+    for b in game_balls:
+        if b.innings == 2:
+            tracker.apply_ball(b)
+    if game_balls:
+        tracker._current_innings = game_balls[-1].innings
+    return tracker.snapshot(last_seq_override=last_seq_override)
 
 
 def _build_innings_stats(
