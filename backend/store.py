@@ -160,6 +160,9 @@ class StoreProtocol(Protocol):
         self, match_id: str, user_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]: ...
     async def score_prediction_record(self, prediction_id: int, points: int) -> None: ...
+    async def void_prediction_record(
+        self, prediction_id: int, reason: str = "over_not_played"
+    ) -> None: ...
     async def get_leaderboard(
         self, match_id: str, game_no: int | None = None
     ) -> list[LeaderboardEntry]: ...
@@ -514,6 +517,8 @@ class MemoryStore:
                 bucket=bucket,
                 points=None,
                 scored=False,
+                status="pending",
+                void_reason=None,
                 created_at=_utc_now_iso(),
             )
             self._predictions.append(rec)
@@ -578,9 +583,30 @@ class MemoryStore:
     async def score_prediction_record(self, prediction_id: int, points: int) -> None:
         async with self._lock:
             for idx, p in enumerate(self._predictions):
-                if p.id == prediction_id:
+                if p.id == prediction_id and not p.scored:
                     self._predictions[idx] = p.model_copy(
-                        update={"points": points, "scored": True}
+                        update={
+                            "points": points,
+                            "scored": True,
+                            "status": "scored",
+                            "void_reason": None,
+                        }
+                    )
+                    return
+
+    async def void_prediction_record(
+        self, prediction_id: int, reason: str = "over_not_played"
+    ) -> None:
+        async with self._lock:
+            for idx, p in enumerate(self._predictions):
+                if p.id == prediction_id and not p.scored:
+                    self._predictions[idx] = p.model_copy(
+                        update={
+                            "points": 0,
+                            "scored": True,
+                            "status": "void",
+                            "void_reason": reason,
+                        }
                     )
                     return
 
@@ -596,7 +622,12 @@ class MemoryStore:
             )
             totals: dict[str, tuple[int, int]] = {}
             for p in self._predictions:
-                if p.match_id != match_id or p.game_no != target_game or not p.scored:
+                if (
+                    p.match_id != match_id
+                    or p.game_no != target_game
+                    or not p.scored
+                    or p.status == "void"
+                ):
                     continue
                 pts, cnt = totals.get(p.user_id, (0, 0))
                 totals[p.user_id] = (pts + (p.points or 0), cnt + 1)
@@ -623,7 +654,7 @@ class MemoryStore:
         async with self._lock:
             totals: dict[str, tuple[int, int]] = {}
             for p in self._predictions:
-                if not p.scored:
+                if not p.scored or p.status == "void":
                     continue
                 pts, cnt = totals.get(p.user_id, (0, 0))
                 totals[p.user_id] = (pts + (p.points or 0), cnt + 1)
@@ -827,6 +858,13 @@ class PostgresStore:
 
     @staticmethod
     def _row_to_prediction(row: Any) -> PredictionRecord:
+        scored = bool(row["scored"])
+        keys = row.keys() if hasattr(row, "keys") else ()
+        raw_status = row["status"] if "status" in keys else None
+        status_val = raw_status if raw_status in ("pending", "scored", "void") else (
+            "scored" if scored else "pending"
+        )
+        void_reason = row["void_reason"] if "void_reason" in keys else None
         return PredictionRecord(
             id=int(row["id"]),
             match_id=str(row["match_id"]),
@@ -836,7 +874,9 @@ class PostgresStore:
             over_num=int(row["over_num"]),
             bucket=row["bucket"],
             points=row["points"],
-            scored=bool(row["scored"]),
+            scored=scored,
+            status=status_val,
+            void_reason=void_reason,
             created_at=_to_iso(row["created_at"]),
         )
 
@@ -1247,7 +1287,8 @@ class PostgresStore:
                     )
                     VALUES ($1, $2, $3::uuid, $4, $5, $6)
                     RETURNING id, match_id, game_no, user_id::text AS user_id,
-                              innings, over_num, bucket, points, scored, created_at
+                              innings, over_num, bucket, points, scored,
+                              status, void_reason, created_at
                     """,
                     match_id,
                     target_game,
@@ -1284,7 +1325,8 @@ class PostgresStore:
             rows = await conn.fetch(
                 """
                 SELECT id, match_id, game_no, user_id::text AS user_id,
-                       innings, over_num, bucket, points, scored, created_at
+                       innings, over_num, bucket, points, scored,
+                       status, void_reason, created_at
                 FROM public.predictions
                 WHERE match_id = $1 AND game_no = $2 AND innings = $3 AND over_num = $4 AND scored = FALSE
                 """,
@@ -1304,7 +1346,8 @@ class PostgresStore:
                 rows = await conn.fetch(
                     """
                     SELECT id, match_id, game_no, user_id::text AS user_id,
-                           innings, over_num, bucket, points, scored, created_at
+                           innings, over_num, bucket, points, scored,
+                           status, void_reason, created_at
                     FROM public.predictions
                     WHERE match_id = $1 AND scored = FALSE
                     """,
@@ -1314,7 +1357,8 @@ class PostgresStore:
                 rows = await conn.fetch(
                     """
                     SELECT id, match_id, game_no, user_id::text AS user_id,
-                           innings, over_num, bucket, points, scored, created_at
+                           innings, over_num, bucket, points, scored,
+                           status, void_reason, created_at
                     FROM public.predictions
                     WHERE match_id = $1 AND game_no = $2 AND scored = FALSE
                     """,
@@ -1340,7 +1384,8 @@ class PostgresStore:
             rows = await conn.fetch(
                 """
                 SELECT id, match_id, game_no, user_id::text AS user_id,
-                       innings, over_num, bucket, points, scored, created_at
+                       innings, over_num, bucket, points, scored,
+                       status, void_reason, created_at
                 FROM public.predictions
                 WHERE match_id = $1 AND game_no = $2 AND user_id = $3::uuid
                 ORDER BY innings DESC, over_num DESC
@@ -1357,11 +1402,26 @@ class PostgresStore:
             await conn.execute(
                 """
                 UPDATE public.predictions
-                SET points = $2, scored = TRUE
-                WHERE id = $1
+                SET points = $2, scored = TRUE, status = 'scored', void_reason = NULL
+                WHERE id = $1 AND scored = FALSE
                 """,
                 int(prediction_id),
                 int(points),
+            )
+
+    async def void_prediction_record(
+        self, prediction_id: int, reason: str = "over_not_played"
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE public.predictions
+                SET points = 0, scored = TRUE, status = 'void', void_reason = $2
+                WHERE id = $1 AND scored = FALSE
+                """,
+                int(prediction_id),
+                str(reason),
             )
 
     async def get_leaderboard(
@@ -1386,7 +1446,7 @@ class PostgresStore:
                        COUNT(*)::int AS predictions_scored
                 FROM public.predictions p
                 LEFT JOIN public.profiles pr ON pr.id = p.user_id
-                WHERE p.match_id = $1 AND p.game_no = $2 AND p.scored = TRUE
+                WHERE p.match_id = $1 AND p.game_no = $2 AND p.scored = TRUE AND p.status <> 'void'
                 GROUP BY p.user_id, pr.name
                 ORDER BY points DESC, predictions_scored DESC, user_name ASC
                 """,
@@ -1415,7 +1475,7 @@ class PostgresStore:
                        COUNT(*)::int AS predictions_scored
                 FROM public.predictions p
                 LEFT JOIN public.profiles pr ON pr.id = p.user_id
-                WHERE p.scored = TRUE
+                WHERE p.scored = TRUE AND p.status <> 'void'
                 GROUP BY p.user_id, pr.name
                 ORDER BY points DESC, predictions_scored DESC, user_name ASC
                 """

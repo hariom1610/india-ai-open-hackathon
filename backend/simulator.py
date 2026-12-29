@@ -218,7 +218,7 @@ class BallSimulator:
         if needs_next_game or (delivery is not None and delivery.match_reset_needed):
             # Ensure any leftover unscored predictions from the finished game are settled first
             await self._settle_game_predictions(
-                match.id, match.current_game_no, existing_balls
+                match.id, match.current_game_no, existing_balls, reason="match_ended"
             )
             # Keep match ID forever ('demo'), advance game_no, preserve monotonic seq, prune old games
             advanced = await self._store.advance_match_game(match.id)
@@ -316,15 +316,38 @@ class BallSimulator:
             self._track_bg_task(
                 self._generate_and_publish_over_commentary(match.id, over_balls)
             )
-            self._track_bg_task(
-                self._score_over_predictions(
-                    match.id,
-                    delivery.innings,
-                    delivery.over_num,
-                    all_balls,
-                    game_no=ball.game_no,
+            if innings_completed:
+                if scoreboard.status == "completed" or delivery.innings == 2:
+                    self._track_bg_task(
+                        self._settle_game_predictions(
+                            match.id,
+                            ball.game_no,
+                            all_balls,
+                            reason="match_ended",
+                            publish_over=(delivery.innings, delivery.over_num),
+                        )
+                    )
+                else:
+                    self._track_bg_task(
+                        self._settle_innings_predictions(
+                            match.id,
+                            ball.game_no,
+                            delivery.innings,
+                            all_balls,
+                            reason="innings_ended",
+                            publish_over=(delivery.innings, delivery.over_num),
+                        )
+                    )
+            else:
+                self._track_bg_task(
+                    self._score_over_predictions(
+                        match.id,
+                        delivery.innings,
+                        delivery.over_num,
+                        all_balls,
+                        game_no=ball.game_no,
+                    )
                 )
-            )
 
         # On innings completion: generate & broadcast innings summary (Tier 3)
         if innings_completed:
@@ -338,32 +361,42 @@ class BallSimulator:
 
         return ball_event
 
-    async def _settle_game_predictions(
-        self, match_id: str, game_no: int, game_balls: list[Any]
+    async def _settle_prediction_batch(
+        self,
+        match_id: str,
+        game_no: int,
+        game_balls: list[Any],
+        pending: list[Any],
+        void_reason: str,
+        publish_over: tuple[InningsNumber, int] | None = None,
     ) -> int:
-        pending = await self._store.get_all_unscored_predictions(
-            match_id, game_no=game_no
-        )
-        if not pending:
-            return 0
-        scored_overs: set[tuple[InningsNumber, int]] = set()
-        scored_count = 0
+        settled_overs: set[tuple[InningsNumber, int]] = set()
+        settled_count = 0
         for pred in pending:
             if pred.id is None:
                 continue
             over_balls = [
                 b
                 for b in game_balls
-                if b.innings == pred.innings and b.over_num == pred.over_num
+                if b.game_no == game_no
+                and b.innings == pred.innings
+                and b.over_num == pred.over_num
             ]
-            over_runs = sum(b.runs + b.extras for b in over_balls)
-            pts = score_prediction(pred.bucket, over_runs)
-            await self._store.score_prediction_record(pred.id, pts)
-            scored_overs.add((pred.innings, pred.over_num))
-            scored_count += 1
-        if scored_count > 0:
+            if over_balls:
+                over_runs = sum(b.runs + b.extras for b in over_balls)
+                pts = score_prediction(pred.bucket, over_runs)
+                await self._store.score_prediction_record(pred.id, pts)
+            else:
+                await self._store.void_prediction_record(pred.id, reason=void_reason)
+            settled_overs.add((pred.innings, pred.over_num))
+            settled_count += 1
+        if settled_count > 0 or publish_over is not None:
             leaderboard = await self._store.get_leaderboard(match_id, game_no=game_no)
-            last_inn, last_over = max(scored_overs)
+            if settled_overs:
+                last_inn, last_over = max(settled_overs)
+            else:
+                assert publish_over is not None
+                last_inn, last_over = publish_over
             ev = WsLeaderboardUpdateEvent(
                 type="leaderboard_update",
                 match_id=match_id,
@@ -373,7 +406,68 @@ class BallSimulator:
                 leaderboard=leaderboard,
             )
             await self._hub.publish_event(match_id, ev.model_dump())
-        return scored_count
+        return settled_count
+
+    async def _settle_innings_predictions(
+        self,
+        match_id: str,
+        game_no: int,
+        innings: InningsNumber,
+        game_balls: list[Any],
+        reason: str = "innings_ended",
+        publish_over: tuple[InningsNumber, int] | None = None,
+    ) -> int:
+        try:
+            all_pending = await self._store.get_all_unscored_predictions(
+                match_id, game_no=game_no
+            )
+            pending = [p for p in all_pending if p.innings == innings]
+            return await self._settle_prediction_batch(
+                match_id,
+                game_no,
+                game_balls,
+                pending,
+                void_reason=reason,
+                publish_over=publish_over,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Innings prediction settlement failed for %s game %s inn %s: %s",
+                match_id,
+                game_no,
+                innings,
+                exc,
+            )
+            return 0
+
+    async def _settle_game_predictions(
+        self,
+        match_id: str,
+        game_no: int,
+        game_balls: list[Any],
+        reason: str = "match_ended",
+        publish_over: tuple[InningsNumber, int] | None = None,
+    ) -> int:
+        try:
+            pending = await self._store.get_all_unscored_predictions(
+                match_id, game_no=game_no
+            )
+            return await self._settle_prediction_batch(
+                match_id,
+                game_no,
+                game_balls,
+                pending,
+                void_reason=reason,
+                publish_over=publish_over,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Game prediction settlement failed for %s game %s: %s",
+                match_id,
+                game_no,
+                exc,
+            )
+            return 0
 
     async def recover_completed_match(self, match_id: str = "demo") -> bool:
         """Recover a match (such as 'demo') that is stuck in completed state on startup."""
@@ -397,6 +491,9 @@ class BallSimulator:
         if not is_completed:
             return False
 
+        await self._settle_game_predictions(
+            match_id, match.current_game_no, game_balls, reason="match_ended"
+        )
         if game_balls:
             await self._store.advance_match_game(match_id)
         else:
@@ -405,7 +502,7 @@ class BallSimulator:
         return True
 
     async def recover_unscored_predictions(self, match_id: str) -> int:
-        """Score any pending predictions for overs/innings/games that already ended."""
+        """Settle or void any pending predictions for overs/innings/games that already ended."""
         match = await self._store.get_match(match_id)
         if not match:
             return 0
@@ -422,17 +519,21 @@ class BallSimulator:
             game_balls = await self._store.get_game_balls(match_id, game_no)
             if game_no < match.current_game_no:
                 scored_count += await self._settle_game_predictions(
-                    match_id, game_no, game_balls
+                    match_id, game_no, game_balls, reason="match_ended"
                 )
                 continue
 
             if not game_balls:
+                if match.status == "completed":
+                    scored_count += await self._settle_game_predictions(
+                        match_id, game_no, [], reason="match_ended"
+                    )
                 continue
 
             scoreboard = compute_scoreboard(match, game_balls)
             current_innings = scoreboard.innings
             scored_overs: set[tuple[InningsNumber, int]] = set()
-            game_scored = 0
+            game_settled = 0
 
             for pred in preds:
                 if pred.id is None:
@@ -452,13 +553,23 @@ class BallSimulator:
                     b.over_num > pred.over_num for b in inn_balls
                 )
                 if inn_ended or over_ended:
-                    over_runs = sum(b.runs + b.extras for b in over_balls)
-                    pts = score_prediction(pred.bucket, over_runs)
-                    await self._store.score_prediction_record(pred.id, pts)
+                    if over_balls:
+                        over_runs = sum(b.runs + b.extras for b in over_balls)
+                        pts = score_prediction(pred.bucket, over_runs)
+                        await self._store.score_prediction_record(pred.id, pts)
+                    else:
+                        reason = (
+                            "match_ended"
+                            if scoreboard.status == "completed"
+                            else ("innings_ended" if inn_ended else "over_not_played")
+                        )
+                        await self._store.void_prediction_record(
+                            pred.id, reason=reason
+                        )
                     scored_overs.add((pred.innings, pred.over_num))
-                    game_scored += 1
+                    game_settled += 1
 
-            if game_scored > 0:
+            if game_settled > 0:
                 leaderboard = await self._store.get_leaderboard(
                     match_id, game_no=game_no
                 )
@@ -472,7 +583,7 @@ class BallSimulator:
                     leaderboard=leaderboard,
                 )
                 await self._hub.publish_event(match_id, ev.model_dump())
-                scored_count += game_scored
+                scored_count += game_settled
 
         return scored_count
 

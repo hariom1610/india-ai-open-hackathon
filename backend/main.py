@@ -331,11 +331,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        if match.status == "completed":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Prediction locked: match has already completed.",
-            )
         if payload.over >= MAX_OVERS_PER_INNINGS:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -343,23 +338,40 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
 
         balls = await store.get_game_balls(match_id, match.current_game_no)
-        # Lock predictions once any ball in that (innings, over_num) of the current game
-        # has been bowled or if that innings has already progressed past the requested over.
-        if balls:
-            current_innings = balls[-1].innings
-            if payload.innings < current_innings:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Prediction locked: innings has already completed.",
-                )
-            inn_balls = [b for b in balls if b.innings == payload.innings]
-            if inn_balls:
-                max_over_started = max(b.over_num for b in inn_balls)
-                if payload.over <= max_over_started:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"Prediction locked: over {payload.over} has already started.",
-                    )
+        scoreboard = compute_scoreboard(match, balls)
+        if match.status == "completed" or scoreboard.status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prediction locked: match has already completed.",
+            )
+
+        open_innings = scoreboard.open_prediction_innings
+        open_over = scoreboard.open_prediction_over
+        if (
+            not scoreboard.predictions_open
+            or open_innings is None
+            or open_over is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Predictions are closed for this match.",
+            )
+
+        if payload.innings < open_innings:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prediction locked: innings has already completed.",
+            )
+        if payload.innings == open_innings and payload.over < open_over:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Prediction locked: over {payload.over} has already started.",
+            )
+        if payload.innings != open_innings or payload.over != open_over:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only Innings {open_innings}, Over {open_over} is open for prediction right now.",
+            )
 
         try:
             return await store.create_prediction(

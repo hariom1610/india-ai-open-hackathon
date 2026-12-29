@@ -8,6 +8,7 @@ export type UserRole = "fan" | "admin";
 export type MatchStatus = "upcoming" | "live" | "completed";
 export type InningsNumber = 1 | 2;
 export type PredictionBucket = "0-5" | "6-10" | "11+";
+export type PredictionStatus = "pending" | "scored" | "void";
 export type ExtraType = "wide" | "noball" | "bye" | "legbye" | "penalty";
 
 export interface HealthResponse {
@@ -157,6 +158,8 @@ export interface PredictionRecord {
   bucket: PredictionBucket;
   points?: number | null;
   scored: boolean;
+  status?: PredictionStatus;
+  void_reason?: string | null;
   created_at?: string | null;
 }
 

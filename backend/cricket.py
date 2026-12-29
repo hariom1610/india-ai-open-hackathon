@@ -352,6 +352,19 @@ def compute_scoreboard(
         predictions_open = False
         open_prediction_innings = None
         open_prediction_over = None
+    elif current_innings == 2 and (
+        wickets >= MAX_WICKETS_PER_INNINGS
+        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+    ):
+        predictions_open = False
+        open_prediction_innings = None
+        open_prediction_over = None
+    elif current_innings == 1 and (
+        wickets >= MAX_WICKETS_PER_INNINGS
+        or legal_balls >= MAX_OVERS_PER_INNINGS * 6
+    ):
+        open_prediction_innings = 2
+        open_prediction_over = 0
     elif not active_balls:
         open_prediction_innings = current_innings
         open_prediction_over = 0

@@ -17,6 +17,7 @@ UserRole = Literal["fan", "admin"]
 MatchStatus = Literal["upcoming", "live", "completed"]
 InningsNumber = Literal[1, 2]
 PredictionBucket = Literal["0-5", "6-10", "11+"]
+PredictionStatus = Literal["pending", "scored", "void"]
 ExtraType = Literal["wide", "noball", "bye", "legbye", "penalty"]
 
 
@@ -211,6 +212,8 @@ class PredictionRecord(BaseModel):
     bucket: PredictionBucket
     points: int | None = None
     scored: bool = False
+    status: PredictionStatus = "pending"
+    void_reason: str | None = None
     created_at: str | None = None
 
 

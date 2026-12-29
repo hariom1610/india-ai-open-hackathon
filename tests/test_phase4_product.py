@@ -175,6 +175,12 @@ def test_p4_2_all_time_leaderboard_survives_restart_and_hides_user_ids():
                 assert p.status_code == 201
                 for i in range(1, 11):
                     await app.state.store.append_ball(
+                        match_id="demo", innings=1, over_num=(i - 1) // 6, ball_in_over=((i - 1) % 6) + 1,
+                        is_legal=True, runs=0, extras=0, extra_type=None,
+                        is_wicket=True, wicket_type="bowled", batter=f"A{i}", bowler="M. Starc",
+                    )
+                for i in range(1, 11):
+                    await app.state.store.append_ball(
                         match_id="demo", innings=2, over_num=(i - 1) // 6, ball_in_over=((i - 1) % 6) + 1,
                         is_legal=True, runs=0, extras=0, extra_type=None,
                         is_wicket=True, wicket_type="bowled", batter=f"B{i}", bowler="J. Bumrah",
