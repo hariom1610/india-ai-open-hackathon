@@ -39,7 +39,6 @@ interface Toast {
 }
 
 export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
-  const [activeMatchId, setActiveMatchId] = useState<string>(matchId);
   const [activeTab, setActiveTab] = useState<TabId>("live");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -111,14 +110,6 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     [pushToast]
   );
 
-  const handleMatchSwitch = useCallback(
-    (newMatchId: string) => {
-      setActiveMatchId(newMatchId);
-      pushToast("New match started — switched to live feed", "info");
-    },
-    [pushToast]
-  );
-
   const {
     scoreboard,
     balls,
@@ -131,10 +122,9 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     appendChatMessage,
     setLeaderboard,
   } = useMatchSocket({
-    matchId: activeMatchId,
+    matchId,
     onWicket: handleWicket,
     onWsError: handleWsError,
-    onMatchSwitch: handleMatchSwitch,
   });
 
   const tabs = useMemo(() => {
@@ -237,7 +227,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
       />,
       <PredictTab
         key="panel-content-predict"
-        matchId={activeMatchId}
+        matchId={matchId}
         scoreboard={scoreboard}
         balls={balls}
         leaderboard={leaderboard}
@@ -247,19 +237,19 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
       />,
       <ChatTab
         key="panel-content-chat"
-        matchId={activeMatchId}
+        matchId={matchId}
         messages={chatMessages}
         user={user}
         onRequireAuth={() => setAuthModalOpen(true)}
         onMessageSent={appendChatMessage}
       />,
-      <AskTab key="panel-content-ask" matchId={activeMatchId} scoreboard={scoreboard} />,
+      <AskTab key="panel-content-ask" matchId={matchId} scoreboard={scoreboard} />,
     ];
     if (user?.role === "admin") {
       basePanels.push(
         <AdminTab
           key="panel-content-admin"
-          matchId={activeMatchId}
+          matchId={matchId}
           scoreboard={scoreboard}
           recentBalls={balls}
         />
@@ -272,7 +262,7 @@ export function MatchClient({ matchId = "demo" }: { matchId?: string }) {
     liveBallSeqs,
     inningsSummaries,
     isInitialLoading,
-    activeMatchId,
+    matchId,
     leaderboard,
     user,
     chatMessages,

@@ -47,7 +47,7 @@ def _run_async(coro):
 # ---------------------------------------------------------------------------
 
 
-def test_bug1_match_restart_creates_new_match_id_and_emits_switch():
+def test_bug1_match_restart_keeps_demo_id_increments_game_no_and_seq():
     async def scenario():
         settings = _make_settings()
         store = MemoryStore()
@@ -56,7 +56,7 @@ def test_bug1_match_restart_creates_new_match_id_and_emits_switch():
         ai = AIService(settings=settings, limiter=LLMRateLimiter())
         sim = BallSimulator(settings=settings, store=store, hub=hub, ai_service=ai)
 
-        # Seed a completed 2nd innings (10 wickets in innings 2) on match "demo"
+        # Seed a completed 2nd innings (10 wickets in innings 2) on match "demo" game 1
         for i in range(1, 11):
             await store.append_ball(
                 match_id="demo",
@@ -81,17 +81,29 @@ def test_bug1_match_restart_creates_new_match_id_and_emits_switch():
             while not q.empty():
                 events.append(q.get_nowait())
 
-        # The old match "demo" must NOT have its balls wiped and seq restarted at 1.
-        old_balls = await store.get_all_balls("demo")
-        assert len(old_balls) == 10, "Old match history should be preserved on restart"
-
-        # A new match run must be created and a match_switch event broadcast
+        # Match ID stays 'demo' forever; no match_switch event; seq strictly increases
         matches = await store.list_matches()
-        assert len(matches) >= 2, f"Expected new match ID on restart, got {[m.id for m in matches]}"
+        assert [m.id for m in matches] == ["demo"]
+        assert matches[0].current_game_no == 2
+        assert matches[0].status == "live"
+        assert matches[0].current_innings == 1
+
+        assert ev.match_id == "demo"
+        assert ev.game_no == 2
+        assert ev.seq == 11
+        assert ev.innings == 1
+        assert ev.scoreboard.status == "live"
+        assert ev.scoreboard.runs == 4
+
         switch_events = [e for e in events if e.get("type") == "match_switch"]
-        assert len(switch_events) == 1, f"Expected match_switch event, got {[e.get('type') for e in events]}"
-        assert switch_events[0]["new_match_id"] != "demo"
-        assert ev.match_id == switch_events[0]["new_match_id"]
+        assert switch_events == []
+
+        # Game 1 balls are still retained alongside game 2 balls
+        all_retained = await store.get_balls_since("demo", 0)
+        assert len(all_retained) == 11
+        assert [b.seq for b in all_retained] == list(range(1, 12))
+        assert len(await store.get_game_balls("demo", 1)) == 10
+        assert len(await store.get_game_balls("demo", 2)) == 1
 
     _run_async(scenario())
 

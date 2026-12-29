@@ -145,14 +145,21 @@ def _compute_innings_totals(balls: list[Ball]) -> tuple[int, int, int]:
     return runs, min(wickets, MAX_WICKETS_PER_INNINGS), legal_balls
 
 
-def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
-    """Compute exact scoreboard strictly from legal balls and recorded runs/extras."""
-    innings_1_balls = [b for b in balls if b.innings == 1]
-    innings_2_balls = [b for b in balls if b.innings == 2]
+def compute_scoreboard(
+    match: Match,
+    balls: list[Ball],
+    last_seq_override: int | None = None,
+) -> Scoreboard:
+    """Compute exact scoreboard strictly from the current game's balls."""
+    target_game_no = match.current_game_no
+    game_balls = [b for b in balls if b.game_no == target_game_no]
+
+    innings_1_balls = [b for b in game_balls if b.innings == 1]
+    innings_2_balls = [b for b in game_balls if b.innings == 2]
 
     current_innings: InningsNumber = match.current_innings
-    if balls:
-        current_innings = balls[-1].innings
+    if game_balls:
+        current_innings = game_balls[-1].innings
 
     batting_team = match.team_a if current_innings == 1 else match.team_b
     bowling_team = match.team_b if current_innings == 1 else match.team_a
@@ -238,7 +245,10 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
             wickets=b_wkts,
         )
 
-    last_seq = max((b.seq for b in balls), default=0)
+    last_seq = max(
+        max((b.seq for b in game_balls), default=0),
+        last_seq_override or 0,
+    )
 
     # Server-authoritative prediction open/lock state:
     # Locks on the FIRST delivery of an over (including wide/no-ball).
@@ -271,6 +281,7 @@ def compute_scoreboard(match: Match, balls: list[Ball]) -> Scoreboard:
 
     return Scoreboard(
         match_id=match.id,
+        game_no=target_game_no,
         team_a=match.team_a,
         team_b=match.team_b,
         batting_team=batting_team,
@@ -300,9 +311,10 @@ def compute_match_stats(
     innings: InningsNumber | None = None,
 ) -> dict[str, Any]:
     """Build deterministic verified JSON stats snapshot for grounded AI Q&A & summaries."""
-    scoreboard = compute_scoreboard(match, balls)
+    game_balls = [b for b in balls if b.game_no == match.current_game_no]
+    scoreboard = compute_scoreboard(match, game_balls)
     target_innings = innings or scoreboard.innings
-    inn_balls = [b for b in balls if b.innings == target_innings]
+    inn_balls = [b for b in game_balls if b.innings == target_innings]
 
     total_runs, total_wickets, legal_balls = _compute_innings_totals(inn_balls)
     fours = sum(1 for b in inn_balls if b.runs == 4)
@@ -384,6 +396,7 @@ def compute_match_stats(
 
     return {
         "match_id": match.id,
+        "game_no": match.current_game_no,
         "team_a": match.team_a,
         "team_b": match.team_b,
         "innings": target_innings,

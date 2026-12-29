@@ -104,6 +104,7 @@ class Match(BaseModel):
     team_b: str
     status: MatchStatus = "live"
     current_innings: InningsNumber = 1
+    current_game_no: int = Field(ge=1, default=1)
     created_at: str | None = None
 
 
@@ -118,6 +119,7 @@ class Ball(BaseModel):
 
     id: int | None = None
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     seq: int = Field(ge=1)
     innings: InningsNumber
     over_num: int = Field(ge=0)
@@ -164,6 +166,7 @@ class Scoreboard(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     team_a: str
     team_b: str
     batting_team: str
@@ -201,6 +204,7 @@ class PredictionRecord(BaseModel):
 
     id: int | None = None
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     user_id: str
     innings: InningsNumber
     over_num: int = Field(ge=0)
@@ -258,6 +262,7 @@ class InningsSummaryRecord(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     innings: InningsNumber
     highlights: dict[str, Any] | list[str]
     created_at: str | None = None
@@ -321,6 +326,7 @@ class WsBallEvent(BaseModel):
 
     type: Literal["ball"] = "ball"
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     seq: int = Field(ge=1)
     innings: InningsNumber
     over_num: int = Field(ge=0)
@@ -343,6 +349,7 @@ class WsCommentaryUpdateEvent(BaseModel):
 
     type: Literal["commentary_update"] = "commentary_update"
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     seq: int = Field(ge=1)
     commentary: str
 
@@ -352,6 +359,7 @@ class WsLeaderboardUpdateEvent(BaseModel):
 
     type: Literal["leaderboard_update"] = "leaderboard_update"
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     innings: InningsNumber
     over: int = Field(ge=0)
     leaderboard: list[LeaderboardEntry]
@@ -362,6 +370,7 @@ class WsInningsSummaryEvent(BaseModel):
 
     type: Literal["innings_summary"] = "innings_summary"
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     innings: InningsNumber
     highlights: dict[str, Any] | list[str]
 
@@ -386,20 +395,12 @@ class WsScoreboardEvent(BaseModel):
     scoreboard: Scoreboard
 
 
-class WsMatchSwitchEvent(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    type: Literal["match_switch"] = "match_switch"
-    match_id: str
-    new_match_id: str
-    reason: str | None = None
-
-
 class WsReplayCompleteEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     type: Literal["replay_complete"] = "replay_complete"
     match_id: str
+    game_no: int = Field(ge=1, default=1)
     last_seq: int = Field(ge=0, default=0)
 
 
@@ -419,7 +420,6 @@ WsEvent = Annotated[
         WsInningsSummaryEvent,
         WsChatMessageEvent,
         WsScoreboardEvent,
-        WsMatchSwitchEvent,
         WsReplayCompleteEvent,
         WsErrorEvent,
     ],

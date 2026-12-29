@@ -27,8 +27,11 @@ from shared.contracts import (
 )
 
 
+RETAINED_GAMES_COUNT = 5
+
+
 class DuplicatePredictionError(Exception):
-    """Raised when a user submits a duplicate prediction for (match, innings, over_num)."""
+    """Raised when a user submits a duplicate prediction for (match, game_no, innings, over_num)."""
 
 
 class DuplicateUserError(Exception):
@@ -98,6 +101,12 @@ class StoreProtocol(Protocol):
     async def update_match_state(
         self, match_id: str, status: MatchStatus, current_innings: InningsNumber
     ) -> None: ...
+    async def advance_match_game(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> Match | None: ...
+    async def prune_old_games(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> int: ...
 
     # Balls
     async def append_ball(
@@ -116,8 +125,10 @@ class StoreProtocol(Protocol):
         bowler: str,
         commentary: str | None = None,
         seq: int | None = None,
+        game_no: int | None = None,
     ) -> Ball: ...
     async def get_balls_since(self, match_id: str, since_seq: int) -> list[Ball]: ...
+    async def get_game_balls(self, match_id: str, game_no: int) -> list[Ball]: ...
     async def get_all_balls(self, match_id: str) -> list[Ball]: ...
     async def update_ball_commentary(
         self, match_id: str, seq: int, commentary: str
@@ -133,18 +144,25 @@ class StoreProtocol(Protocol):
         innings: InningsNumber,
         over_num: int,
         bucket: PredictionBucket,
+        game_no: int | None = None,
     ) -> PredictionRecord: ...
     async def get_unscored_predictions_for_over(
-        self, match_id: str, innings: InningsNumber, over_num: int
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        over_num: int,
+        game_no: int | None = None,
     ) -> list[PredictionRecord]: ...
     async def get_all_unscored_predictions(
-        self, match_id: str
+        self, match_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]: ...
     async def get_user_predictions(
-        self, match_id: str, user_id: str
+        self, match_id: str, user_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]: ...
     async def score_prediction_record(self, prediction_id: int, points: int) -> None: ...
-    async def get_leaderboard(self, match_id: str) -> list[LeaderboardEntry]: ...
+    async def get_leaderboard(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[LeaderboardEntry]: ...
     async def get_all_time_leaderboard(self) -> list[LeaderboardEntry]: ...
 
     # Privacy-minimal Metrics & Durable AI Daily Quota
@@ -163,9 +181,15 @@ class StoreProtocol(Protocol):
 
     # Innings Summaries
     async def save_innings_summary(
-        self, match_id: str, innings: InningsNumber, highlights: dict[str, Any] | list[str]
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        highlights: dict[str, Any] | list[str],
+        game_no: int | None = None,
     ) -> None: ...
-    async def get_innings_summaries(self, match_id: str) -> list[dict[str, Any]]: ...
+    async def get_innings_summaries(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[dict[str, Any]]: ...
 
 
 class MemoryStore:
@@ -179,14 +203,15 @@ class MemoryStore:
         self._passwords: dict[str, str] = {}
         self._emails: dict[str, str] = {}  # lower(email) -> user_id
         self._matches: dict[str, Match] = {}
+        self._match_last_seq: dict[str, int] = {}
         self._balls: dict[str, list[Ball]] = {}
         self._ball_id_seq = 0
         self._predictions: list[PredictionRecord] = []
         self._prediction_id_seq = 0
-        self._prediction_keys: set[tuple[str, str, int, int]] = set()
+        self._prediction_keys: set[tuple[str, int, str, int, int]] = set()
         self._chat: dict[str, list[ChatMessage]] = {}
         self._chat_id_seq = 0
-        self._summaries: dict[tuple[str, int], dict[str, Any]] = {}
+        self._summaries: dict[tuple[str, int, int], dict[str, Any]] = {}
         self._daily_visits: dict[str, dict[str, int]] = {}
         self._ai_rpd_daily: dict[tuple[str, str], int] = {}
         self._admin_email = admin_email.strip().lower()
@@ -201,8 +226,10 @@ class MemoryStore:
                     team_b="Australia",
                     status="live",
                     current_innings=1,
+                    current_game_no=1,
                     created_at=_utc_now_iso(),
                 )
+            self._match_last_seq.setdefault("demo", 0)
             self._balls.setdefault("demo", [])
             self._chat.setdefault("demo", [])
 
@@ -278,6 +305,7 @@ class MemoryStore:
     async def upsert_match(self, match: Match) -> Match:
         async with self._lock:
             self._matches[match.id] = match
+            self._match_last_seq.setdefault(match.id, 0)
             self._balls.setdefault(match.id, [])
             self._chat.setdefault(match.id, [])
             return match
@@ -291,6 +319,70 @@ class MemoryStore:
                 self._matches[match_id] = m.model_copy(
                     update={"status": status, "current_innings": current_innings}
                 )
+
+    def _prune_old_games_locked(
+        self, match_id: str, current_game_no: int, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> int:
+        safe_keep = max(1, keep_games)
+        min_retained = max(1, current_game_no - (safe_keep - 1))
+
+        balls = self._balls.get(match_id, [])
+        kept_balls = [b for b in balls if b.game_no >= min_retained]
+        pruned = len(balls) - len(kept_balls)
+        self._balls[match_id] = kept_balls
+
+        kept_preds = [
+            p
+            for p in self._predictions
+            if not (p.match_id == match_id and p.game_no < min_retained)
+        ]
+        pruned += len(self._predictions) - len(kept_preds)
+        self._predictions = kept_preds
+        self._prediction_keys = {
+            k
+            for k in self._prediction_keys
+            if not (k[0] == match_id and k[1] < min_retained)
+        }
+
+        stale_summary_keys = [
+            k
+            for k in self._summaries
+            if k[0] == match_id and k[1] < min_retained
+        ]
+        for k in stale_summary_keys:
+            del self._summaries[k]
+        pruned += len(stale_summary_keys)
+        return pruned
+
+    async def advance_match_game(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> Match | None:
+        async with self._lock:
+            m = self._matches.get(match_id)
+            if not m:
+                return None
+            new_game_no = m.current_game_no + 1
+            updated = m.model_copy(
+                update={
+                    "status": "live",
+                    "current_innings": 1,
+                    "current_game_no": new_game_no,
+                }
+            )
+            self._matches[match_id] = updated
+            self._prune_old_games_locked(match_id, new_game_no, keep_games=keep_games)
+            return updated
+
+    async def prune_old_games(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> int:
+        async with self._lock:
+            m = self._matches.get(match_id)
+            if not m:
+                return 0
+            return self._prune_old_games_locked(
+                match_id, m.current_game_no, keep_games=keep_games
+            )
 
     async def append_ball(
         self,
@@ -308,15 +400,27 @@ class MemoryStore:
         bowler: str,
         commentary: str | None = None,
         seq: int | None = None,
+        game_no: int | None = None,
     ) -> Ball:
         async with self._lock:
+            match = self._matches.get(match_id)
+            assigned_game_no = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
             balls = self._balls.setdefault(match_id, [])
-            next_seq = (balls[-1].seq + 1) if balls else 1
-            assigned_seq = seq if seq is not None else next_seq
+            current_last = max(
+                self._match_last_seq.get(match_id, 0),
+                max((b.seq for b in balls), default=0),
+            )
+            assigned_seq = int(seq) if seq is not None else (current_last + 1)
+            self._match_last_seq[match_id] = max(current_last, assigned_seq)
             self._ball_id_seq += 1
             ball = Ball(
                 id=self._ball_id_seq,
                 match_id=match_id,
+                game_no=assigned_game_no,
                 seq=assigned_seq,
                 innings=innings,
                 over_num=over_num,
@@ -333,12 +437,18 @@ class MemoryStore:
                 created_at=_utc_now_iso(),
             )
             balls.append(ball)
+            balls.sort(key=lambda b: b.seq)
             return ball
 
     async def get_balls_since(self, match_id: str, since_seq: int) -> list[Ball]:
         async with self._lock:
             balls = self._balls.get(match_id, [])
             return [b for b in balls if b.seq > since_seq]
+
+    async def get_game_balls(self, match_id: str, game_no: int) -> list[Ball]:
+        async with self._lock:
+            balls = self._balls.get(match_id, [])
+            return [b for b in balls if b.game_no == int(game_no)]
 
     async def get_all_balls(self, match_id: str) -> list[Ball]:
         async with self._lock:
@@ -357,12 +467,15 @@ class MemoryStore:
     async def get_last_seq(self, match_id: str) -> int:
         async with self._lock:
             balls = self._balls.get(match_id, [])
-            return balls[-1].seq if balls else 0
+            return max(
+                self._match_last_seq.get(match_id, 0),
+                max((b.seq for b in balls), default=0),
+            )
 
     async def reset_match_balls(self, match_id: str) -> None:
         async with self._lock:
             self._balls[match_id] = []
-            # Reset predictions for the looped match so new predictions can be made
+            # Reset predictions for the match while preserving monotonic seq cursor
             self._predictions = [p for p in self._predictions if p.match_id != match_id]
             self._prediction_keys = {
                 k for k in self._prediction_keys if k[0] != match_id
@@ -375,18 +488,26 @@ class MemoryStore:
         innings: InningsNumber,
         over_num: int,
         bucket: PredictionBucket,
+        game_no: int | None = None,
     ) -> PredictionRecord:
         async with self._lock:
-            key = (match_id, user_id, int(innings), int(over_num))
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
+            key = (match_id, target_game, user_id, int(innings), int(over_num))
             if key in self._prediction_keys:
                 raise DuplicatePredictionError(
-                    "Prediction already exists for this match, innings, and over."
+                    "Prediction already exists for this match, game, innings, and over."
                 )
             self._prediction_keys.add(key)
             self._prediction_id_seq += 1
             rec = PredictionRecord(
                 id=self._prediction_id_seq,
                 match_id=match_id,
+                game_no=target_game,
                 user_id=user_id,
                 innings=innings,
                 over_num=over_num,
@@ -399,36 +520,57 @@ class MemoryStore:
             return rec
 
     async def get_unscored_predictions_for_over(
-        self, match_id: str, innings: InningsNumber, over_num: int
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        over_num: int,
+        game_no: int | None = None,
     ) -> list[PredictionRecord]:
         async with self._lock:
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
             return [
                 p
                 for p in self._predictions
                 if p.match_id == match_id
+                and p.game_no == target_game
                 and p.innings == innings
                 and p.over_num == over_num
                 and not p.scored
             ]
 
     async def get_all_unscored_predictions(
-        self, match_id: str
+        self, match_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]:
         async with self._lock:
             return [
                 p
                 for p in self._predictions
-                if p.match_id == match_id and not p.scored
+                if p.match_id == match_id
+                and (game_no is None or p.game_no == int(game_no))
+                and not p.scored
             ]
 
     async def get_user_predictions(
-        self, match_id: str, user_id: str
+        self, match_id: str, user_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]:
         async with self._lock:
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
             mine = [
                 p
                 for p in self._predictions
-                if p.match_id == match_id and p.user_id == user_id
+                if p.match_id == match_id
+                and p.game_no == target_game
+                and p.user_id == user_id
             ]
             mine.sort(key=lambda p: (int(p.innings), int(p.over_num)), reverse=True)
             return mine
@@ -442,11 +584,19 @@ class MemoryStore:
                     )
                     return
 
-    async def get_leaderboard(self, match_id: str) -> list[LeaderboardEntry]:
+    async def get_leaderboard(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[LeaderboardEntry]:
         async with self._lock:
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
             totals: dict[str, tuple[int, int]] = {}
             for p in self._predictions:
-                if p.match_id != match_id or not p.scored:
+                if p.match_id != match_id or p.game_no != target_game or not p.scored:
                     continue
                 pts, cnt = totals.get(p.user_id, (0, 0))
                 totals[p.user_id] = (pts + (p.points or 0), cnt + 1)
@@ -554,22 +704,43 @@ class MemoryStore:
             return list(msgs[-limit:])
 
     async def save_innings_summary(
-        self, match_id: str, innings: InningsNumber, highlights: dict[str, Any] | list[str]
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        highlights: dict[str, Any] | list[str],
+        game_no: int | None = None,
     ) -> None:
         async with self._lock:
-            self._summaries[(match_id, int(innings))] = {
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
+            self._summaries[(match_id, target_game, int(innings))] = {
                 "match_id": match_id,
+                "game_no": target_game,
                 "innings": innings,
                 "highlights": highlights,
                 "created_at": _utc_now_iso(),
             }
 
-    async def get_innings_summaries(self, match_id: str) -> list[dict[str, Any]]:
+    async def get_innings_summaries(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[dict[str, Any]]:
         async with self._lock:
+            match = self._matches.get(match_id)
+            target_game = (
+                int(game_no)
+                if game_no is not None
+                else (match.current_game_no if match else 1)
+            )
             return [
                 val
-                for (m_id, _), val in sorted(self._summaries.items(), key=lambda x: x[0][1])
-                if m_id == match_id
+                for (m_id, g_no, _), val in sorted(
+                    self._summaries.items(), key=lambda x: (x[0][1], x[0][2])
+                )
+                if m_id == match_id and g_no == target_game
             ]
 
 
@@ -595,8 +766,10 @@ class PostgresStore:
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO public.matches (id, team_a, team_b, status, current_innings)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO public.matches (
+                    id, team_a, team_b, status, current_innings, current_game_no, last_seq
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (id) DO NOTHING
                 """,
                 "demo",
@@ -604,6 +777,8 @@ class PostgresStore:
                 "Australia",
                 "live",
                 1,
+                1,
+                0,
             )
 
     async def close(self) -> None:
@@ -621,6 +796,7 @@ class PostgresStore:
         return Ball(
             id=int(row["id"]),
             match_id=str(row["match_id"]),
+            game_no=int(row["game_no"]),
             seq=int(row["seq"]),
             innings=int(row["innings"]),  # type: ignore[arg-type]
             over_num=int(row["over_num"]),
@@ -634,6 +810,33 @@ class PostgresStore:
             batter=str(row["batter"]),
             bowler=str(row["bowler"]),
             commentary=row["commentary"],
+            created_at=_to_iso(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_match(row: Any) -> Match:
+        return Match(
+            id=str(row["id"]),
+            team_a=str(row["team_a"]),
+            team_b=str(row["team_b"]),
+            status=row["status"],
+            current_innings=int(row["current_innings"]),
+            current_game_no=int(row["current_game_no"]),
+            created_at=_to_iso(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_prediction(row: Any) -> PredictionRecord:
+        return PredictionRecord(
+            id=int(row["id"]),
+            match_id=str(row["match_id"]),
+            game_no=int(row["game_no"]),
+            user_id=str(row["user_id"]),
+            innings=int(row["innings"]),
+            over_num=int(row["over_num"]),
+            bucket=row["bucket"],
+            points=row["points"],
+            scored=bool(row["scored"]),
             created_at=_to_iso(row["created_at"]),
         )
 
@@ -717,29 +920,19 @@ class PostgresStore:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT id, team_a, team_b, status, current_innings, created_at
+                SELECT id, team_a, team_b, status, current_innings, current_game_no, created_at
                 FROM public.matches
                 ORDER BY created_at ASC
                 """
             )
-        return [
-            Match(
-                id=str(r["id"]),
-                team_a=str(r["team_a"]),
-                team_b=str(r["team_b"]),
-                status=r["status"],
-                current_innings=int(r["current_innings"]),
-                created_at=_to_iso(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_match(r) for r in rows]
 
     async def get_match(self, match_id: str) -> Match | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             r = await conn.fetchrow(
                 """
-                SELECT id, team_a, team_b, status, current_innings, created_at
+                SELECT id, team_a, team_b, status, current_innings, current_game_no, created_at
                 FROM public.matches
                 WHERE id = $1
                 """,
@@ -747,43 +940,33 @@ class PostgresStore:
             )
         if not r:
             return None
-        return Match(
-            id=str(r["id"]),
-            team_a=str(r["team_a"]),
-            team_b=str(r["team_b"]),
-            status=r["status"],
-            current_innings=int(r["current_innings"]),
-            created_at=_to_iso(r["created_at"]),
-        )
+        return self._row_to_match(r)
 
     async def upsert_match(self, match: Match) -> Match:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             r = await conn.fetchrow(
                 """
-                INSERT INTO public.matches (id, team_a, team_b, status, current_innings)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO public.matches (
+                    id, team_a, team_b, status, current_innings, current_game_no, last_seq
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, 0)
                 ON CONFLICT (id) DO UPDATE
                     SET team_a = EXCLUDED.team_a,
                         team_b = EXCLUDED.team_b,
                         status = EXCLUDED.status,
-                        current_innings = EXCLUDED.current_innings
-                RETURNING id, team_a, team_b, status, current_innings, created_at
+                        current_innings = EXCLUDED.current_innings,
+                        current_game_no = EXCLUDED.current_game_no
+                RETURNING id, team_a, team_b, status, current_innings, current_game_no, created_at
                 """,
                 match.id,
                 match.team_a,
                 match.team_b,
                 match.status,
                 int(match.current_innings),
+                int(match.current_game_no),
             )
-        return Match(
-            id=str(r["id"]),
-            team_a=str(r["team_a"]),
-            team_b=str(r["team_b"]),
-            status=r["status"],
-            current_innings=int(r["current_innings"]),
-            created_at=_to_iso(r["created_at"]),
-        )
+        return self._row_to_match(r)
 
     async def update_match_state(
         self, match_id: str, status: MatchStatus, current_innings: InningsNumber
@@ -801,6 +984,66 @@ class PostgresStore:
                 int(current_innings),
             )
 
+    @staticmethod
+    async def _prune_old_games_conn(
+        conn: Any, match_id: str, current_game_no: int, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> int:
+        safe_keep = max(1, keep_games)
+        min_retained = max(1, current_game_no - (safe_keep - 1))
+        total = 0
+        for table in ("balls", "predictions", "innings_summaries"):
+            status_str = await conn.execute(
+                f"DELETE FROM public.{table} WHERE match_id = $1 AND game_no < $2",
+                match_id,
+                min_retained,
+            )
+            if isinstance(status_str, str):
+                parts = status_str.split()
+                if parts and parts[-1].isdigit():
+                    total += int(parts[-1])
+        return total
+
+    async def advance_match_game(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> Match | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    UPDATE public.matches
+                    SET current_game_no = current_game_no + 1,
+                        current_innings = 1,
+                        status = 'live'
+                    WHERE id = $1
+                    RETURNING id, team_a, team_b, status, current_innings, current_game_no, created_at
+                    """,
+                    match_id,
+                )
+                if not row:
+                    return None
+                new_game_no = int(row["current_game_no"])
+                await self._prune_old_games_conn(
+                    conn, match_id, new_game_no, keep_games=keep_games
+                )
+        return self._row_to_match(row)
+
+    async def prune_old_games(
+        self, match_id: str, keep_games: int = RETAINED_GAMES_COUNT
+    ) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                current_game_no = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1 FOR UPDATE",
+                    match_id,
+                )
+                if current_game_no is None:
+                    return 0
+                return await self._prune_old_games_conn(
+                    conn, match_id, int(current_game_no), keep_games=keep_games
+                )
+
     async def append_ball(
         self,
         match_id: str,
@@ -817,36 +1060,67 @@ class PostgresStore:
         bowler: str,
         commentary: str | None = None,
         seq: int | None = None,
+        game_no: int | None = None,
     ) -> Ball:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # Atomically lock the match row and allocate the next monotonic seq
                 if seq is None:
-                    next_seq = await conn.fetchval(
+                    meta = await conn.fetchrow(
                         """
-                        SELECT COALESCE(MAX(seq), 0) + 1
-                        FROM public.balls
-                        WHERE match_id = $1
+                        UPDATE public.matches
+                        SET last_seq = GREATEST(
+                            last_seq,
+                            COALESCE((SELECT MAX(seq) FROM public.balls WHERE match_id = $1), 0)
+                        ) + 1
+                        WHERE id = $1
+                        RETURNING last_seq, current_game_no
                         """,
                         match_id,
                     )
-                    assigned_seq = int(next_seq)
+                    if not meta:
+                        raise ValueError(f"Match '{match_id}' not found.")
+                    assigned_seq = int(meta["last_seq"])
+                    assigned_game_no = (
+                        int(game_no)
+                        if game_no is not None
+                        else int(meta["current_game_no"])
+                    )
                 else:
                     assigned_seq = int(seq)
+                    meta = await conn.fetchrow(
+                        """
+                        UPDATE public.matches
+                        SET last_seq = GREATEST(last_seq, $2)
+                        WHERE id = $1
+                        RETURNING current_game_no
+                        """,
+                        match_id,
+                        assigned_seq,
+                    )
+                    if not meta:
+                        raise ValueError(f"Match '{match_id}' not found.")
+                    assigned_game_no = (
+                        int(game_no)
+                        if game_no is not None
+                        else int(meta["current_game_no"])
+                    )
 
                 row = await conn.fetchrow(
                     """
                     INSERT INTO public.balls (
-                        match_id, seq, innings, over_num, ball_in_over,
+                        match_id, game_no, seq, innings, over_num, ball_in_over,
                         is_legal, runs, extras, extra_type, is_wicket,
                         wicket_type, batter, bowler, commentary
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                    RETURNING id, match_id, seq, innings, over_num, ball_in_over,
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                    RETURNING id, match_id, game_no, seq, innings, over_num, ball_in_over,
                               is_legal, runs, extras, extra_type, is_wicket,
                               wicket_type, batter, bowler, commentary, created_at
                     """,
                     match_id,
+                    assigned_game_no,
                     assigned_seq,
                     int(innings),
                     int(over_num),
@@ -868,7 +1142,7 @@ class PostgresStore:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT id, match_id, seq, innings, over_num, ball_in_over,
+                SELECT id, match_id, game_no, seq, innings, over_num, ball_in_over,
                        is_legal, runs, extras, extra_type, is_wicket,
                        wicket_type, batter, bowler, commentary, created_at
                 FROM public.balls
@@ -877,6 +1151,23 @@ class PostgresStore:
                 """,
                 match_id,
                 int(since_seq),
+            )
+        return [self._row_to_ball(r) for r in rows]
+
+    async def get_game_balls(self, match_id: str, game_no: int) -> list[Ball]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, match_id, game_no, seq, innings, over_num, ball_in_over,
+                       is_legal, runs, extras, extra_type, is_wicket,
+                       wicket_type, batter, bowler, commentary, created_at
+                FROM public.balls
+                WHERE match_id = $1 AND game_no = $2
+                ORDER BY seq ASC
+                """,
+                match_id,
+                int(game_no),
             )
         return [self._row_to_ball(r) for r in rows]
 
@@ -904,9 +1195,10 @@ class PostgresStore:
         async with pool.acquire() as conn:
             val = await conn.fetchval(
                 """
-                SELECT COALESCE(MAX(seq), 0)
-                FROM public.balls
-                WHERE match_id = $1
+                SELECT GREATEST(
+                    COALESCE((SELECT last_seq FROM public.matches WHERE id = $1), 0),
+                    COALESCE((SELECT MAX(seq) FROM public.balls WHERE match_id = $1), 0)
+                )
                 """,
                 match_id,
             )
@@ -932,22 +1224,33 @@ class PostgresStore:
         innings: InningsNumber,
         over_num: int,
         bucket: PredictionBucket,
+        game_no: int | None = None,
     ) -> PredictionRecord:
         import asyncpg  # type: ignore
 
         pool = self._require_pool()
         try:
             async with pool.acquire() as conn:
+                if game_no is None:
+                    val = await conn.fetchval(
+                        "SELECT current_game_no FROM public.matches WHERE id = $1",
+                        match_id,
+                    )
+                    target_game = int(val or 1)
+                else:
+                    target_game = int(game_no)
+
                 row = await conn.fetchrow(
                     """
                     INSERT INTO public.predictions (
-                        match_id, user_id, innings, over_num, bucket
+                        match_id, game_no, user_id, innings, over_num, bucket
                     )
-                    VALUES ($1, $2::uuid, $3, $4, $5)
-                    RETURNING id, match_id, user_id::text AS user_id,
+                    VALUES ($1, $2, $3::uuid, $4, $5, $6)
+                    RETURNING id, match_id, game_no, user_id::text AS user_id,
                               innings, over_num, bucket, points, scored, created_at
                     """,
                     match_id,
+                    target_game,
                     user_id,
                     int(innings),
                     int(over_num),
@@ -955,111 +1258,98 @@ class PostgresStore:
                 )
         except asyncpg.UniqueViolationError as exc:
             raise DuplicatePredictionError(
-                "Prediction already exists for this match, innings, and over."
+                "Prediction already exists for this match, game, innings, and over."
             ) from exc
 
-        return PredictionRecord(
-            id=int(row["id"]),
-            match_id=str(row["match_id"]),
-            user_id=str(row["user_id"]),
-            innings=int(row["innings"]),
-            over_num=int(row["over_num"]),
-            bucket=row["bucket"],
-            points=row["points"],
-            scored=bool(row["scored"]),
-            created_at=_to_iso(row["created_at"]),
-        )
+        return self._row_to_prediction(row)
 
     async def get_unscored_predictions_for_over(
-        self, match_id: str, innings: InningsNumber, over_num: int
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        over_num: int,
+        game_no: int | None = None,
     ) -> list[PredictionRecord]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
+            if game_no is None:
+                val = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1",
+                    match_id,
+                )
+                target_game = int(val or 1)
+            else:
+                target_game = int(game_no)
+
             rows = await conn.fetch(
                 """
-                SELECT id, match_id, user_id::text AS user_id,
+                SELECT id, match_id, game_no, user_id::text AS user_id,
                        innings, over_num, bucket, points, scored, created_at
                 FROM public.predictions
-                WHERE match_id = $1 AND innings = $2 AND over_num = $3 AND scored = FALSE
+                WHERE match_id = $1 AND game_no = $2 AND innings = $3 AND over_num = $4 AND scored = FALSE
                 """,
                 match_id,
+                target_game,
                 int(innings),
                 int(over_num),
             )
-        return [
-            PredictionRecord(
-                id=int(r["id"]),
-                match_id=str(r["match_id"]),
-                user_id=str(r["user_id"]),
-                innings=int(r["innings"]),
-                over_num=int(r["over_num"]),
-                bucket=r["bucket"],
-                points=r["points"],
-                scored=bool(r["scored"]),
-                created_at=_to_iso(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_prediction(r) for r in rows]
 
     async def get_all_unscored_predictions(
-        self, match_id: str
+        self, match_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, match_id, user_id::text AS user_id,
-                       innings, over_num, bucket, points, scored, created_at
-                FROM public.predictions
-                WHERE match_id = $1 AND scored = FALSE
-                """,
-                match_id,
-            )
-        return [
-            PredictionRecord(
-                id=int(r["id"]),
-                match_id=str(r["match_id"]),
-                user_id=str(r["user_id"]),
-                innings=int(r["innings"]),
-                over_num=int(r["over_num"]),
-                bucket=r["bucket"],
-                points=r["points"],
-                scored=bool(r["scored"]),
-                created_at=_to_iso(r["created_at"]),
-            )
-            for r in rows
-        ]
+            if game_no is None:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, match_id, game_no, user_id::text AS user_id,
+                           innings, over_num, bucket, points, scored, created_at
+                    FROM public.predictions
+                    WHERE match_id = $1 AND scored = FALSE
+                    """,
+                    match_id,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, match_id, game_no, user_id::text AS user_id,
+                           innings, over_num, bucket, points, scored, created_at
+                    FROM public.predictions
+                    WHERE match_id = $1 AND game_no = $2 AND scored = FALSE
+                    """,
+                    match_id,
+                    int(game_no),
+                )
+        return [self._row_to_prediction(r) for r in rows]
 
     async def get_user_predictions(
-        self, match_id: str, user_id: str
+        self, match_id: str, user_id: str, game_no: int | None = None
     ) -> list[PredictionRecord]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
+            if game_no is None:
+                val = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1",
+                    match_id,
+                )
+                target_game = int(val or 1)
+            else:
+                target_game = int(game_no)
+
             rows = await conn.fetch(
                 """
-                SELECT id, match_id, user_id::text AS user_id,
+                SELECT id, match_id, game_no, user_id::text AS user_id,
                        innings, over_num, bucket, points, scored, created_at
                 FROM public.predictions
-                WHERE match_id = $1 AND user_id = $2::uuid
+                WHERE match_id = $1 AND game_no = $2 AND user_id = $3::uuid
                 ORDER BY innings DESC, over_num DESC
                 """,
                 match_id,
+                target_game,
                 user_id,
             )
-        return [
-            PredictionRecord(
-                id=int(r["id"]),
-                match_id=str(r["match_id"]),
-                user_id=str(r["user_id"]),
-                innings=int(r["innings"]),
-                over_num=int(r["over_num"]),
-                bucket=r["bucket"],
-                points=r["points"],
-                scored=bool(r["scored"]),
-                created_at=_to_iso(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_prediction(r) for r in rows]
 
     async def score_prediction_record(self, prediction_id: int, points: int) -> None:
         pool = self._require_pool()
@@ -1074,9 +1364,20 @@ class PostgresStore:
                 int(points),
             )
 
-    async def get_leaderboard(self, match_id: str) -> list[LeaderboardEntry]:
+    async def get_leaderboard(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[LeaderboardEntry]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
+            if game_no is None:
+                val = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1",
+                    match_id,
+                )
+                target_game = int(val or 1)
+            else:
+                target_game = int(game_no)
+
             rows = await conn.fetch(
                 """
                 SELECT p.user_id::text AS user_id,
@@ -1085,11 +1386,12 @@ class PostgresStore:
                        COUNT(*)::int AS predictions_scored
                 FROM public.predictions p
                 LEFT JOIN public.profiles pr ON pr.id = p.user_id
-                WHERE p.match_id = $1 AND p.scored = TRUE
+                WHERE p.match_id = $1 AND p.game_no = $2 AND p.scored = TRUE
                 GROUP BY p.user_id, pr.name
                 ORDER BY points DESC, predictions_scored DESC, user_name ASC
                 """,
                 match_id,
+                target_game,
             )
         return [
             LeaderboardEntry(
@@ -1264,34 +1566,60 @@ class PostgresStore:
         ]
 
     async def save_innings_summary(
-        self, match_id: str, innings: InningsNumber, highlights: dict[str, Any] | list[str]
+        self,
+        match_id: str,
+        innings: InningsNumber,
+        highlights: dict[str, Any] | list[str],
+        game_no: int | None = None,
     ) -> None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
+            if game_no is None:
+                val = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1",
+                    match_id,
+                )
+                target_game = int(val or 1)
+            else:
+                target_game = int(game_no)
+
             await conn.execute(
                 """
-                INSERT INTO public.innings_summaries (match_id, innings, highlights)
-                VALUES ($1, $2, $3::jsonb)
-                ON CONFLICT (match_id, innings) DO UPDATE
+                INSERT INTO public.innings_summaries (match_id, game_no, innings, highlights)
+                VALUES ($1, $2, $3, $4::jsonb)
+                ON CONFLICT (match_id, game_no, innings) DO UPDATE
                     SET highlights = EXCLUDED.highlights,
                         created_at = NOW()
                 """,
                 match_id,
+                target_game,
                 int(innings),
                 json.dumps(highlights),
             )
 
-    async def get_innings_summaries(self, match_id: str) -> list[dict[str, Any]]:
+    async def get_innings_summaries(
+        self, match_id: str, game_no: int | None = None
+    ) -> list[dict[str, Any]]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
+            if game_no is None:
+                val = await conn.fetchval(
+                    "SELECT current_game_no FROM public.matches WHERE id = $1",
+                    match_id,
+                )
+                target_game = int(val or 1)
+            else:
+                target_game = int(game_no)
+
             rows = await conn.fetch(
                 """
-                SELECT match_id, innings, highlights, created_at
+                SELECT match_id, game_no, innings, highlights, created_at
                 FROM public.innings_summaries
-                WHERE match_id = $1
+                WHERE match_id = $1 AND game_no = $2
                 ORDER BY innings ASC
                 """,
                 match_id,
+                target_game,
             )
         result = []
         for r in rows:
@@ -1304,6 +1632,7 @@ class PostgresStore:
             result.append(
                 {
                     "match_id": str(r["match_id"]),
+                    "game_no": int(r["game_no"]),
                     "innings": int(r["innings"]),
                     "highlights": hl,
                     "created_at": _to_iso(r["created_at"]),

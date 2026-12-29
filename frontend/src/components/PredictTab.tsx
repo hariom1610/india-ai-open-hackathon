@@ -115,6 +115,23 @@ export function PredictTab({
     void fetchMyPredictions();
   }, [fetchMyPredictions]);
 
+  const gameNo = scoreboard?.game_no;
+  const prevGameNoRef = useRef<number | undefined>(gameNo);
+  useEffect(() => {
+    if (
+      gameNo !== undefined &&
+      prevGameNoRef.current !== undefined &&
+      gameNo !== prevGameNoRef.current
+    ) {
+      setInnings(serverOpenInnings);
+      setOverNum(serverOpenOver);
+      setError(null);
+      setSuccess(null);
+      void fetchMyPredictions();
+    }
+    prevGameNoRef.current = gameNo;
+  }, [gameNo, serverOpenInnings, serverOpenOver, fetchMyPredictions]);
+
   useEffect(() => {
     if (user && leaderboard.length > 0) {
       void fetchMyPredictions();

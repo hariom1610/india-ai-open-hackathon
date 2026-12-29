@@ -174,9 +174,12 @@ def test_p4_2_all_time_leaderboard_survives_restart_and_hides_user_ids():
                     )
                 await app.state.simulator.recover_unscored_predictions("demo")
 
-                # Trigger match restart (creates new match ID)
+                # Trigger next game on 'demo' (keeps ID 'demo', increments game_no & seq)
                 ev = await app.state.simulator.emit_single_ball("demo", forced_outcome="4")
-                assert ev is not None and ev.match_id != "demo"
+                assert ev is not None
+                assert ev.match_id == "demo"
+                assert ev.game_no == 2
+                assert ev.seq > 10
 
                 # Public all-time leaderboard MUST still contain Legend Fan's 10 pts
                 lb_all = await client.get("/api/leaderboard")

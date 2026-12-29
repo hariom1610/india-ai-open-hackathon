@@ -13,6 +13,7 @@ import {
   createEmptyMatchCursor,
   isLivePostReplayBall,
   mergeBallIntoFeed,
+  shouldRolloverGame,
 } from "./socketState";
 import type {
   Ball,
@@ -28,7 +29,6 @@ export interface UseMatchSocketOptions {
   matchId: string;
   onWicket?: (ball: Ball) => void;
   onWsError?: (code: string, message: string) => void;
-  onMatchSwitch?: (newMatchId: string) => void;
 }
 
 export interface UseMatchSocketState {
@@ -50,7 +50,6 @@ export function useMatchSocket({
   matchId,
   onWicket,
   onWsError,
-  onMatchSwitch,
 }: UseMatchSocketOptions): UseMatchSocketState {
   const [scoreboard, setScoreboard] = useState<Scoreboard | null>(null);
   const [balls, setBalls] = useState<Ball[]>([]);
@@ -67,22 +66,47 @@ export function useMatchSocket({
   const seenSeqRef = useRef<Set<number>>(new Set());
   const seenChatIdsRef = useRef<Set<number>>(new Set());
   const lastSeqRef = useRef<number>(0);
+  const gameNoRef = useRef<number | null>(null);
   const replayCompleteRef = useRef<boolean>(false);
   const scoreboardRef = useRef<Scoreboard | null>(null);
   const ballsRef = useRef<Ball[]>([]);
   const onWicketRef = useRef(onWicket);
   const onWsErrorRef = useRef(onWsError);
-  const onMatchSwitchRef = useRef(onMatchSwitch);
 
   onWicketRef.current = onWicket;
   onWsErrorRef.current = onWsError;
-  onMatchSwitchRef.current = onMatchSwitch;
 
   const persist = useCallback(
-    (nextSeq: number, nextScoreboard: Scoreboard | null, nextBalls: Ball[]) => {
-      void saveCachedSnapshot(matchId, nextSeq, nextScoreboard, nextBalls);
+    (
+      nextSeq: number,
+      nextScoreboard: Scoreboard | null,
+      nextBalls: Ball[],
+      nextGameNo: number | null = gameNoRef.current
+    ) => {
+      void saveCachedSnapshot(
+        matchId,
+        nextSeq,
+        nextScoreboard,
+        nextBalls,
+        nextGameNo
+      );
     },
     [matchId]
+  );
+
+  const rolloverToGame = useCallback(
+    (nextGameNo: number, nextScoreboard: Scoreboard | null = null) => {
+      gameNoRef.current = nextGameNo;
+      ballsRef.current = [];
+      scoreboardRef.current = nextScoreboard;
+      setBalls([]);
+      setLiveBallSeqs(new Set());
+      setInningsSummaries([]);
+      setLeaderboard([]);
+      setScoreboard(nextScoreboard);
+      persist(lastSeqRef.current, nextScoreboard, [], nextGameNo);
+    },
+    [persist]
   );
 
   const mergeBall = useCallback(
@@ -93,14 +117,27 @@ export function useMatchSocket({
         lastSeqRef.current,
         scoreboardRef.current,
         ball,
-        nextScoreboard
+        nextScoreboard,
+        gameNoRef.current
       );
       seenSeqRef.current = merged.seenSeq;
-      if (nextScoreboard) {
+      if (merged.gameNo !== null) {
+        gameNoRef.current = merged.gameNo;
+      }
+      if (merged.gameChanged) {
+        setInningsSummaries([]);
+        setLeaderboard([]);
+        setLiveBallSeqs(new Set());
+      }
+      if (nextScoreboard || merged.gameChanged) {
         scoreboardRef.current = merged.scoreboard;
         setScoreboard(merged.scoreboard);
       }
       if (!merged.inserted) {
+        if (merged.lastSeq > lastSeqRef.current) {
+          lastSeqRef.current = merged.lastSeq;
+          setLastSeq(merged.lastSeq);
+        }
         return false;
       }
 
@@ -108,7 +145,7 @@ export function useMatchSocket({
       setBalls(merged.balls);
       lastSeqRef.current = merged.lastSeq;
       setLastSeq(merged.lastSeq);
-      persist(merged.lastSeq, merged.scoreboard, merged.balls);
+      persist(merged.lastSeq, merged.scoreboard, merged.balls, merged.gameNo);
 
       if (isLivePostReplayBall(isLivePush, merged.inserted)) {
         setLiveBallSeqs((prev) => {
@@ -139,11 +176,12 @@ export function useMatchSocket({
   useEffect(() => {
     let cancelled = false;
 
-    // Reset per-match cursor refs when switching to a new match ID
+    // Reset per-match cursor refs on mount / matchId change
     const emptyCursor = createEmptyMatchCursor();
     seenSeqRef.current = emptyCursor.seenSeq;
     seenChatIdsRef.current = new Set();
     lastSeqRef.current = emptyCursor.lastSeq;
+    gameNoRef.current = emptyCursor.gameNo;
     replayCompleteRef.current = false;
     scoreboardRef.current = emptyCursor.scoreboard;
     ballsRef.current = emptyCursor.balls;
@@ -159,6 +197,13 @@ export function useMatchSocket({
     async function hydrate() {
       const cached = await loadCachedSnapshot(matchId);
       if (cancelled) return;
+
+      const cachedGameNo =
+        cached.gameNo ??
+        cached.scoreboard?.game_no ??
+        cached.balls[0]?.game_no ??
+        null;
+      gameNoRef.current = cachedGameNo;
 
       if (cached.balls.length > 0) {
         const sorted = [...cached.balls].sort((a, b) => b.seq - a.seq);
@@ -191,30 +236,89 @@ export function useMatchSocket({
         let nextScoreboard = scoreboardRef.current;
         if (sbRes.status === "fulfilled") {
           nextScoreboard = sbRes.value;
+          const incomingGameNo = nextScoreboard.game_no ?? null;
+          if (shouldRolloverGame(gameNoRef.current, incomingGameNo)) {
+            ballsRef.current = [];
+            setBalls([]);
+            setLiveBallSeqs(new Set());
+            setInningsSummaries([]);
+            setLeaderboard([]);
+          }
+          if (incomingGameNo !== null) {
+            gameNoRef.current = incomingGameNo;
+          }
           scoreboardRef.current = nextScoreboard;
           setScoreboard(nextScoreboard);
         }
 
         if (ballsRes.status === "fulfilled" && ballsRes.value.balls.length > 0) {
+          const allRetained = ballsRes.value.balls;
+          const maxRetainedSeq = allRetained.reduce(
+            (max, b) => Math.max(max, b.seq),
+            lastSeqRef.current
+          );
+          const maxRetainedGame = allRetained.reduce<number | null>(
+            (max, b) =>
+              typeof b.game_no === "number"
+                ? max === null
+                  ? b.game_no
+                  : Math.max(max, b.game_no)
+                : max,
+            gameNoRef.current
+          );
+          const targetGameNo =
+            nextScoreboard?.game_no ?? maxRetainedGame ?? gameNoRef.current;
+          if (shouldRolloverGame(gameNoRef.current, targetGameNo)) {
+            ballsRef.current = [];
+            setInningsSummaries([]);
+            setLeaderboard([]);
+            setLiveBallSeqs(new Set());
+          }
+          if (targetGameNo !== null) {
+            gameNoRef.current = targetGameNo;
+          }
+
+          const currentGameBalls =
+            targetGameNo !== null
+              ? allRetained.filter(
+                  (b) => b.game_no === undefined || b.game_no === targetGameNo
+                )
+              : allRetained;
+
           const map = new Map<number, Ball>();
-          for (const b of ballsRef.current) map.set(b.seq, b);
-          for (const b of ballsRes.value.balls) {
+          for (const b of ballsRef.current) {
+            if (
+              targetGameNo === null ||
+              b.game_no === undefined ||
+              b.game_no === targetGameNo
+            ) {
+              map.set(b.seq, b);
+            }
+          }
+          for (const b of allRetained) {
             seenSeqRef.current.add(b.seq);
+          }
+          for (const b of currentGameBalls) {
             map.set(b.seq, b);
           }
           const merged = Array.from(map.values()).sort((a, b) => b.seq - a.seq);
           ballsRef.current = merged;
           setBalls(merged);
-          const maxSeq = merged[0]?.seq ?? lastSeqRef.current;
+          const maxSeq = Math.max(
+            maxRetainedSeq,
+            nextScoreboard?.last_seq || 0
+          );
           lastSeqRef.current = maxSeq;
           setLastSeq(maxSeq);
-          persist(maxSeq, nextScoreboard, merged);
+          persist(maxSeq, nextScoreboard, merged, gameNoRef.current);
         } else if (nextScoreboard) {
-          persist(
-            Math.max(lastSeqRef.current, nextScoreboard.last_seq || 0),
-            nextScoreboard,
-            ballsRef.current
+          const maxSeq = Math.max(
+            lastSeqRef.current,
+            nextScoreboard.last_seq || 0
           );
+          lastSeqRef.current = maxSeq;
+          setLastSeq(maxSeq);
+          persist(maxSeq, nextScoreboard, ballsRef.current, gameNoRef.current);
         }
 
         if (lbRes.status === "fulfilled") {
@@ -232,6 +336,7 @@ export function useMatchSocket({
             (s) => ({
               type: "innings_summary",
               match_id: s.match_id,
+              game_no: s.game_no,
               innings: s.innings,
               highlights: s.highlights,
             })
@@ -289,6 +394,15 @@ export function useMatchSocket({
           const nextSeq = Math.max(lastSeqRef.current, event.last_seq || 0);
           lastSeqRef.current = nextSeq;
           setLastSeq(nextSeq);
+          if (shouldRolloverGame(gameNoRef.current, event.game_no)) {
+            rolloverToGame(event.game_no as number, null);
+          } else if (
+            gameNoRef.current === null &&
+            typeof event.game_no === "number"
+          ) {
+            gameNoRef.current = event.game_no;
+            persist(nextSeq, scoreboardRef.current, ballsRef.current, event.game_no);
+          }
           break;
         }
         case "ball": {
@@ -302,19 +416,48 @@ export function useMatchSocket({
           break;
         }
         case "commentary_update": {
+          if (
+            typeof event.game_no === "number" &&
+            gameNoRef.current !== null &&
+            event.game_no !== gameNoRef.current
+          ) {
+            break;
+          }
           const nextBalls = ballsRef.current.map((b) =>
             b.seq === event.seq ? { ...b, commentary: event.commentary } : b
           );
           ballsRef.current = nextBalls;
           setBalls(nextBalls);
-          persist(lastSeqRef.current, scoreboardRef.current, nextBalls);
+          persist(
+            lastSeqRef.current,
+            scoreboardRef.current,
+            nextBalls,
+            gameNoRef.current
+          );
           break;
         }
         case "leaderboard_update": {
+          if (
+            typeof event.game_no === "number" &&
+            gameNoRef.current !== null &&
+            event.game_no < gameNoRef.current
+          ) {
+            break;
+          }
           setLeaderboard(event.leaderboard);
           break;
         }
         case "innings_summary": {
+          if (
+            typeof event.game_no === "number" &&
+            gameNoRef.current !== null &&
+            event.game_no < gameNoRef.current
+          ) {
+            break;
+          }
+          if (shouldRolloverGame(gameNoRef.current, event.game_no)) {
+            rolloverToGame(event.game_no as number, null);
+          }
           setInningsSummaries((prev) => {
             if (prev.some((s) => s.innings === event.innings)) {
               return prev.map((s) =>
@@ -337,21 +480,35 @@ export function useMatchSocket({
           break;
         }
         case "scoreboard": {
-          scoreboardRef.current = event.scoreboard;
-          setScoreboard(event.scoreboard);
           const nextSeq = Math.max(
             lastSeqRef.current,
             event.scoreboard.last_seq || 0
           );
           lastSeqRef.current = nextSeq;
           setLastSeq(nextSeq);
-          persist(nextSeq, event.scoreboard, ballsRef.current);
-          break;
-        }
-        case "match_switch": {
-          if (event.new_match_id && event.new_match_id !== matchId) {
-            onMatchSwitchRef.current?.(event.new_match_id);
+          const incomingGameNo = event.scoreboard.game_no ?? null;
+          if (
+            incomingGameNo !== null &&
+            gameNoRef.current !== null &&
+            incomingGameNo < gameNoRef.current
+          ) {
+            break;
           }
+          if (shouldRolloverGame(gameNoRef.current, incomingGameNo)) {
+            rolloverToGame(incomingGameNo as number, event.scoreboard);
+            break;
+          }
+          if (incomingGameNo !== null) {
+            gameNoRef.current = incomingGameNo;
+          }
+          scoreboardRef.current = event.scoreboard;
+          setScoreboard(event.scoreboard);
+          persist(
+            nextSeq,
+            event.scoreboard,
+            ballsRef.current,
+            gameNoRef.current
+          );
           break;
         }
         case "error": {
@@ -451,7 +608,7 @@ export function useMatchSocket({
         }
       }
     };
-  }, [appendChatMessage, isHydrated, matchId, mergeBall, persist]);
+  }, [appendChatMessage, isHydrated, matchId, mergeBall, persist, rolloverToGame]);
 
   return {
     scoreboard,

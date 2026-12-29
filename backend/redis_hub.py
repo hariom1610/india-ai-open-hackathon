@@ -81,7 +81,6 @@ class RedisHub:
         self._mem_windows: dict[str, deque[float]] = {}
         self._mem_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._mem_sim_states: dict[str, str] = {}
-        self._mem_active_matches: dict[str, str] = {}
         self._mem_viewers: dict[str, dict[str, float]] = {}  # match_id -> {conn_id: expire_mono}
 
     @property
@@ -235,7 +234,7 @@ class RedisHub:
             return True, remaining, 0
 
     # ------------------------------------------------------------------
-    # Shared Simulator State & Active Match Pointer
+    # Shared Simulator State
     # ------------------------------------------------------------------
 
     async def set_simulator_state(self, match_id: str, state: str) -> None:
@@ -262,29 +261,6 @@ class RedisHub:
                 logger.warning("Redis get_simulator_state error: %s; using memory fallback.", exc)
         async with self._mem_lock:
             return self._mem_sim_states.get(match_id)
-
-    async def set_active_match(self, base_match_id: str, active_match_id: str) -> None:
-        key = f"sim:active:{base_match_id}"
-        if self._using_redis and self._client is not None:
-            try:
-                await self._client.set(key, active_match_id)
-                return
-            except Exception as exc:
-                logger.warning("Redis set_active_match error: %s", exc)
-        async with self._mem_lock:
-            self._mem_active_matches[base_match_id] = active_match_id
-
-    async def get_active_match(self, base_match_id: str) -> str:
-        key = f"sim:active:{base_match_id}"
-        if self._using_redis and self._client is not None:
-            try:
-                val = await self._client.get(key)
-                if val:
-                    return str(val)
-            except Exception as exc:
-                logger.warning("Redis get_active_match error: %s", exc)
-        async with self._mem_lock:
-            return self._mem_active_matches.get(base_match_id, base_match_id)
 
     # ------------------------------------------------------------------
     # Distributed Viewer Presence (avoids AI spend with 0 viewers)

@@ -156,6 +156,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.simulator = simulator
 
         await simulator.recover_unscored_predictions("demo")
+        await simulator.recover_completed_match("demo")
 
         if settings.simulator_auto_start:
             await simulator.start("demo")
@@ -266,8 +267,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        balls = await store.get_all_balls(match_id)
-        return compute_scoreboard(match, balls)
+        balls = await store.get_game_balls(match_id, match.current_game_no)
+        last_seq = await store.get_last_seq(match_id)
+        return compute_scoreboard(match, balls, last_seq_override=last_seq)
 
     @app.get("/api/matches/{match_id}/summaries")
     async def get_match_summaries(match_id: str, request: Request) -> dict[str, Any]:
@@ -275,7 +277,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        summaries = await store.get_innings_summaries(match_id)
+        summaries = await store.get_innings_summaries(
+            match_id, game_no=match.current_game_no
+        )
         sanitized = []
         for s in summaries:
             hl = s.get("highlights")
@@ -314,9 +318,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 detail=f"Over must be between 0 and {MAX_OVERS_PER_INNINGS - 1}.",
             )
 
-        balls = await store.get_all_balls(match_id)
-        # Lock predictions once any ball in that (innings, over_num) has been bowled
-        # or if that innings has already progressed past the requested over.
+        balls = await store.get_game_balls(match_id, match.current_game_no)
+        # Lock predictions once any ball in that (innings, over_num) of the current game
+        # has been bowled or if that innings has already progressed past the requested over.
         if balls:
             current_innings = balls[-1].innings
             if payload.innings < current_innings:
@@ -340,6 +344,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 innings=payload.innings,
                 over_num=payload.over,
                 bucket=payload.bucket,
+                game_no=match.current_game_no,
             )
         except DuplicatePredictionError as exc:
             raise HTTPException(
@@ -357,7 +362,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        preds = await store.get_user_predictions(match_id, user.id)
+        preds = await store.get_user_predictions(
+            match_id, user.id, game_no=match.current_game_no
+        )
         return {"match_id": match_id, "predictions": preds}
 
     async def _sanitize_public_leaderboard(
@@ -396,7 +403,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        entries = await store.get_leaderboard(match_id)
+        entries = await store.get_leaderboard(match_id, game_no=match.current_game_no)
         sanitized = await _sanitize_public_leaderboard(entries, request)
         return LeaderboardResponse(match_id=match_id, leaderboard=sanitized)
 
@@ -581,7 +588,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after_sec)},
             )
 
-        balls = await store.get_all_balls(match_id)
+        balls = await store.get_game_balls(match_id, match.current_game_no)
         stats = compute_match_stats(match, balls)
         res = await ai_service.ask_match(payload.question.strip(), stats)
         return AskResponse(answer=res.answer, grounded=res.grounded, model_tier=None)
@@ -644,7 +651,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if outcome in ("0", "1", "2", "3", "4", "6", "W"):
             ev = await simulator.emit_single_ball(match_id, forced_outcome=outcome)
             if ev is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+                if await store.get_match(match_id) is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Simulator is busy emitting another delivery. Please retry.",
+                )
             label = "Wicket (W)" if outcome == "W" else f"{outcome} run(s)"
             return SimulateResponse(
                 status="ok",
@@ -728,43 +740,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         try:
             # Step 1 & 2: Subscribe FIRST and buffer all incoming events into `queue`
             async with hub.subscribe(match_id) as queue:
-                # Step 3: Query authoritative store for seq > since ORDER BY seq ASC
-                all_balls = await store.get_all_balls(match_id)
-                replay_prefix = [b for b in all_balls if b.seq <= since_seq]
-                replay_balls = [b for b in all_balls if b.seq > since_seq]
+                # Step 3: Query authoritative store.
+                # since=0 replays the current game only; since>0 replays every retained ball after since.
+                current_match = await store.get_match(match_id) or match
+                pre_query_last_seq = await store.get_last_seq(match_id)
 
-                running_balls = list(replay_prefix)
-                for ball in replay_balls:
-                    running_balls.append(ball)
-                    sb = compute_scoreboard(match, running_balls)
-                    ev = WsBallEvent(
-                        type="ball",
-                        match_id=match_id,
-                        seq=ball.seq,
-                        innings=ball.innings,
-                        over_num=ball.over_num,
-                        ball_in_over=ball.ball_in_over,
-                        is_legal=ball.is_legal,
-                        runs=ball.runs,
-                        extras=ball.extras,
-                        extra_type=ball.extra_type,
-                        is_wicket=ball.is_wicket,
-                        wicket_type=ball.wicket_type,
-                        batter=ball.batter,
-                        bowler=ball.bowler,
-                        commentary=ball.commentary,
-                        created_at=ball.created_at,
-                        scoreboard=sb,
-                    )
-                    await websocket.send_json(ev.model_dump())
-                    last_sent_seq = max(last_sent_seq, ball.seq)
-
-                async def _send_ball_from_record(ball: Any, running_balls: list[Any]) -> None:
+                async def _send_ball_from_record(
+                    ball: Any, game_balls: list[Any], match_obj: Any
+                ) -> None:
                     nonlocal last_sent_seq
-                    sb = compute_scoreboard(match, running_balls)
+                    game_match = match_obj.model_copy(
+                        update={"current_game_no": ball.game_no}
+                    )
+                    sb = compute_scoreboard(
+                        game_match, game_balls, last_seq_override=ball.seq
+                    )
                     ev = WsBallEvent(
                         type="ball",
                         match_id=match_id,
+                        game_no=ball.game_no,
                         seq=ball.seq,
                         innings=ball.innings,
                         over_num=ball.over_num,
@@ -783,15 +777,49 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     )
                     await websocket.send_json(ev.model_dump())
                     last_sent_seq = max(last_sent_seq, ball.seq)
+
+                if since_seq == 0:
+                    replay_balls = await store.get_game_balls(
+                        match_id, current_match.current_game_no
+                    )
+                    running_game_balls: list[Any] = []
+                    for ball in replay_balls:
+                        running_game_balls.append(ball)
+                        await _send_ball_from_record(
+                            ball, running_game_balls, current_match
+                        )
+                    if not replay_balls:
+                        last_sent_seq = max(last_sent_seq, pre_query_last_seq)
+                else:
+                    all_balls = await store.get_balls_since(match_id, 0)
+                    running_by_game: dict[int, list[Any]] = defaultdict(list)
+                    replay_balls = []
+                    for b in all_balls:
+                        if b.seq <= since_seq:
+                            running_by_game[b.game_no].append(b)
+                        else:
+                            replay_balls.append(b)
+                    for ball in replay_balls:
+                        running_by_game[ball.game_no].append(ball)
+                        await _send_ball_from_record(
+                            ball, running_by_game[ball.game_no], current_match
+                        )
 
                 async def _resync_from_store() -> None:
-                    current_balls = await store.get_all_balls(match_id)
-                    prefix = [b for b in current_balls if b.seq <= last_sent_seq]
-                    missing = [b for b in current_balls if b.seq > last_sent_seq]
-                    running = list(prefix)
+                    resync_match = await store.get_match(match_id) or current_match
+                    all_current = await store.get_balls_since(match_id, 0)
+                    by_game: dict[int, list[Any]] = defaultdict(list)
+                    missing = []
+                    for b in all_current:
+                        if b.seq <= last_sent_seq:
+                            by_game[b.game_no].append(b)
+                        else:
+                            missing.append(b)
                     for ball in missing:
-                        running.append(ball)
-                        await _send_ball_from_record(ball, running)
+                        by_game[ball.game_no].append(ball)
+                        await _send_ball_from_record(
+                            ball, by_game[ball.game_no], resync_match
+                        )
 
                 # Step 4: Drain buffered events with strict ball seq dedup
                 while not queue.empty():
@@ -811,6 +839,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 replay_done = WsReplayCompleteEvent(
                     type="replay_complete",
                     match_id=match_id,
+                    game_no=current_match.current_game_no,
                     last_seq=last_sent_seq,
                 )
                 await websocket.send_json(replay_done.model_dump())

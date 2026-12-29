@@ -26,6 +26,8 @@ export function computeReconnectDelayMs(
 
 export interface BallMergeResult {
   inserted: boolean;
+  gameChanged: boolean;
+  gameNo: number | null;
   balls: Ball[];
   lastSeq: number;
   seenSeq: Set<number>;
@@ -33,8 +35,9 @@ export interface BallMergeResult {
 }
 
 /**
- * Pure ball deduplication & ordering helper used directly by useMatchSocket.
- * Drops duplicate seq <= already seen while keeping scoreboard up to date.
+ * Pure ball deduplication, game rollover & ordering helper used by useMatchSocket.
+ * - Drops duplicate seq <= already seen and stale balls from an earlier game_no.
+ * - When game_no advances, clears the feed while keeping seenSeq and lastSeq monotonic.
  */
 export function mergeBallIntoFeed(
   currentBalls: Ball[],
@@ -42,25 +45,82 @@ export function mergeBallIntoFeed(
   currentLastSeq: number,
   currentScoreboard: Scoreboard | null,
   incomingBall: Ball,
-  nextScoreboard?: Scoreboard
+  nextScoreboard?: Scoreboard,
+  currentGameNo: number | null = null
 ): BallMergeResult {
-  if (seenSeq.has(incomingBall.seq)) {
+  const effectiveGameNo =
+    currentGameNo ??
+    currentBalls[0]?.game_no ??
+    currentScoreboard?.game_no ??
+    null;
+  const incomingGameNo =
+    incomingBall.game_no ?? nextScoreboard?.game_no ?? effectiveGameNo;
+
+  // Ignore stale ball belonging to an earlier game than the current cursor
+  if (
+    effectiveGameNo !== null &&
+    incomingGameNo !== null &&
+    incomingGameNo < effectiveGameNo
+  ) {
+    const nextSeen = new Set(seenSeq);
+    nextSeen.add(incomingBall.seq);
     return {
       inserted: false,
+      gameChanged: false,
+      gameNo: effectiveGameNo,
+      balls: currentBalls,
+      lastSeq: Math.max(currentLastSeq, incomingBall.seq),
+      seenSeq: nextSeen,
+      scoreboard: currentScoreboard,
+    };
+  }
+
+  if (seenSeq.has(incomingBall.seq)) {
+    const nextSb =
+      nextScoreboard &&
+      (effectiveGameNo === null ||
+        nextScoreboard.game_no === undefined ||
+        nextScoreboard.game_no >= effectiveGameNo)
+        ? nextScoreboard
+        : currentScoreboard;
+    return {
+      inserted: false,
+      gameChanged: false,
+      gameNo: effectiveGameNo,
       balls: currentBalls,
       lastSeq: currentLastSeq,
       seenSeq,
-      scoreboard: nextScoreboard ?? currentScoreboard,
+      scoreboard: nextSb,
     };
   }
 
   const nextSeen = new Set(seenSeq);
   nextSeen.add(incomingBall.seq);
-  const nextBalls = [incomingBall, ...currentBalls].sort((a, b) => b.seq - a.seq);
   const nextSeq = Math.max(currentLastSeq, incomingBall.seq);
+
+  // New game on the same match ID ('demo'): clear old game feed, keep seq cursor
+  if (
+    effectiveGameNo !== null &&
+    incomingGameNo !== null &&
+    incomingGameNo > effectiveGameNo
+  ) {
+    return {
+      inserted: true,
+      gameChanged: true,
+      gameNo: incomingGameNo,
+      balls: [incomingBall],
+      lastSeq: nextSeq,
+      seenSeq: nextSeen,
+      scoreboard: nextScoreboard ?? null,
+    };
+  }
+
+  const nextBalls = [incomingBall, ...currentBalls].sort((a, b) => b.seq - a.seq);
 
   return {
     inserted: true,
+    gameChanged: false,
+    gameNo: incomingGameNo,
     balls: nextBalls,
     lastSeq: nextSeq,
     seenSeq: nextSeen,
@@ -69,18 +129,34 @@ export function mergeBallIntoFeed(
 }
 
 /**
- * Reset cursor state cleanly when switching to a new match ID on restart.
+ * Check whether an incoming game_no is newer than the active game_no.
+ */
+export function shouldRolloverGame(
+  currentGameNo: number | null,
+  incomingGameNo?: number | null
+): boolean {
+  return (
+    currentGameNo !== null &&
+    typeof incomingGameNo === "number" &&
+    incomingGameNo > currentGameNo
+  );
+}
+
+/**
+ * Create an empty initial match cursor.
  */
 export function createEmptyMatchCursor(): {
   balls: Ball[];
   seenSeq: Set<number>;
   lastSeq: number;
+  gameNo: number | null;
   scoreboard: Scoreboard | null;
 } {
   return {
     balls: [],
     seenSeq: new Set<number>(),
     lastSeq: 0,
+    gameNo: null,
     scoreboard: null,
   };
 }

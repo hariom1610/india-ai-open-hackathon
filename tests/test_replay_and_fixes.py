@@ -1,4 +1,4 @@
-"""Regression tests for replay_complete, Ask score grounding, and stop after match_switch."""
+"""Regression tests for replay_complete, Ask score grounding, and simulator stop on demo."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def test_ws_emits_replay_complete_after_replay_and_reconnect():
             assert events[1]["last_seq"] == 2
 
 
-def test_stop_on_switched_match_run_stops_parent_simulator_task():
+def test_stop_on_demo_stops_simulator_task_and_shared_state():
     async def scenario():
         settings = _make_settings(simulator_interval_seconds=0.2)
         store = MemoryStore()
@@ -75,20 +75,14 @@ def test_stop_on_switched_match_run_stops_parent_simulator_task():
         ai = AIService(settings=settings, limiter=LLMRateLimiter())
         sim = BallSimulator(settings=settings, store=store, hub=hub, ai_service=ai)
 
-        # Start under base id "demo"
+        # Start and stop directly on the permanent match ID "demo"
         await sim.start("demo")
         assert sim.is_running("demo") is True
 
-        # Simulate active run switch to demo-run-12345
-        sim._active_match_ids["demo"] = "demo-run-12345"
-
-        # Stopping using the switched run id MUST stop the underlying "demo" task
-        stopped = await sim.stop("demo-run-12345")
+        stopped = await sim.stop("demo")
         assert stopped is True
         assert sim.is_running("demo") is False
-        assert sim.is_running("demo-run-12345") is False
         assert await sim.is_running_shared("demo") is False
-        assert await sim.is_running_shared("demo-run-12345") is False
 
     asyncio.run(scenario())
 
