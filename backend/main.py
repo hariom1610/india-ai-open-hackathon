@@ -846,30 +846,36 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
                 # Step 5: Stream live events + watch client disconnect / frame size
                 async def _recv_guard() -> None:
-                    while True:
-                        msg = await websocket.receive_text()
-                        if len(msg.encode("utf-8")) > settings.max_ws_message_bytes:
-                            err_ev = WsErrorEvent(
-                                code="message_too_large",
-                                message="Incoming WebSocket frame exceeds max allowed size.",
-                            )
-                            await websocket.send_json(err_ev.model_dump())
-                            await websocket.close(code=1009)
-                            return
+                    try:
+                        while True:
+                            msg = await websocket.receive_text()
+                            if len(msg.encode("utf-8")) > settings.max_ws_message_bytes:
+                                err_ev = WsErrorEvent(
+                                    code="message_too_large",
+                                    message="Incoming WebSocket frame exceeds max allowed size.",
+                                )
+                                await websocket.send_json(err_ev.model_dump())
+                                await websocket.close(code=1009)
+                                return
+                    except WebSocketDisconnect:
+                        return
 
                 async def _send_live() -> None:
                     nonlocal last_sent_seq
-                    while True:
-                        event = await queue.get()
-                        if event.get("type") == "_resync":
-                            await _resync_from_store()
-                            continue
-                        if event.get("type") == "ball":
-                            ev_seq = int(event.get("seq", 0))
-                            if ev_seq <= last_sent_seq:
+                    try:
+                        while True:
+                            event = await queue.get()
+                            if event.get("type") == "_resync":
+                                await _resync_from_store()
                                 continue
-                            last_sent_seq = ev_seq
-                        await websocket.send_json(event)
+                            if event.get("type") == "ball":
+                                ev_seq = int(event.get("seq", 0))
+                                if ev_seq <= last_sent_seq:
+                                    continue
+                                last_sent_seq = ev_seq
+                            await websocket.send_json(event)
+                    except WebSocketDisconnect:
+                        return
 
                 recv_task = asyncio.create_task(_recv_guard())
                 send_task = asyncio.create_task(_send_live())
@@ -880,8 +886,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     )
                     for task in pending:
                         task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    if pending:
+                        await asyncio.wait(pending)
                     for task in done:
+                        if task.cancelled():
+                            continue
                         exc = task.exception()
                         if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
                             raise exc
