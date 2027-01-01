@@ -273,7 +273,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
           <div className="kb-surface-subtle flex items-center justify-between gap-3 rounded-xl px-4 py-3 md:col-span-5">
             <div>
               <p className="text-xs text-muted">Score snapshot</p>
-              <p className="mt-0.5 inline-flex items-baseline text-lg font-semibold text-ink tabular-nums">
+              <div className="mt-0.5 inline-flex items-baseline text-lg font-semibold text-ink tabular-nums">
                 {scoreboard ? (
                   <>
                     <SlidingNumber value={scoreboard.runs} />
@@ -286,13 +286,13 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
                 ) : (
                   "—"
                 )}
-              </p>
+              </div>
             </div>
             <div className="text-right">
               <p className="text-xs text-muted">Balls</p>
-              <p className="mt-0.5 text-lg font-semibold text-primary tabular-nums">
+              <div className="mt-0.5 text-lg font-semibold text-primary tabular-nums">
                 <SlidingNumber value={scoreboard?.last_seq ?? 0} />
-              </p>
+              </div>
             </div>
           </div>
         </div>

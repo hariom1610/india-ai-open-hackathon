@@ -298,12 +298,12 @@ export function LiveFeedTab({
                       </p>
                     </div>
                     <div className="text-right tabular-nums">
-                      <p className="text-lg font-semibold text-ink">
+                      <div className="text-lg font-semibold text-ink">
                         <SlidingNumber value={batter.runs} />
                         <span className="ml-1 text-xs font-normal text-muted">
                           ({batter.balls})
                         </span>
-                      </p>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -336,9 +336,9 @@ export function LiveFeedTab({
               <div className="mt-3 grid grid-cols-2 gap-3 tabular-nums">
                 <div className="kb-surface-subtle rounded-xl p-3">
                   <p className="text-xs text-muted">Run rate</p>
-                  <p className="mt-1 text-xl font-semibold text-ink">
+                  <div className="mt-1 text-xl font-semibold text-ink">
                     <SlidingNumber value={scoreboard.run_rate} decimals={2} />
-                  </p>
+                  </div>
                 </div>
                 <div className="kb-surface-subtle rounded-xl p-3">
                   <p className="text-xs text-muted">Boundaries</p>
