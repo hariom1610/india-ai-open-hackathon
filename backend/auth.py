@@ -20,6 +20,88 @@ logger = logging.getLogger(__name__)
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _parse_json_dict(resp: httpx.Response) -> dict[str, Any] | None:
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _map_supabase_signup_error(resp: httpx.Response, *, context: str) -> HTTPException:
+    """Map Supabase Auth signup/admin errors to safe client-facing responses."""
+    body = _parse_json_dict(resp) or {}
+    error_code = str(body.get("error_code") or body.get("error") or "").strip().lower()
+    raw_msg = (
+        body.get("msg")
+        or body.get("error_description")
+        or body.get("message")
+        or ""
+    )
+    upstream_msg = str(raw_msg).strip().replace("\r", " ").replace("\n", " ")
+    msg_lower = upstream_msg.lower()
+
+    if error_code or upstream_msg:
+        logger.warning(
+            "Supabase %s rejected (%s, code=%s): %s",
+            context,
+            resp.status_code,
+            error_code[:64],
+            upstream_msg[:200],
+        )
+    else:
+        logger.warning("Supabase %s rejected (%s).", context, resp.status_code)
+
+    is_duplicate = (
+        resp.status_code == status.HTTP_409_CONFLICT
+        or error_code in {"email_exists", "user_already_exists"}
+        or "already registered" in msg_lower
+        or "already exists" in msg_lower
+        or "email_exists" in msg_lower
+        or "duplicate" in msg_lower
+    )
+    if is_duplicate:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    is_weak_password = (
+        error_code == "weak_password"
+        or "weak_password" in msg_lower
+        or (
+            "password" in msg_lower
+            and any(
+                marker in msg_lower
+                for marker in (
+                    "weak",
+                    "at least",
+                    "too short",
+                    "strength",
+                    "easy to guess",
+                    "characters",
+                )
+            )
+        )
+    )
+    if is_weak_password:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password does not meet security requirements. Please choose a stronger password.",
+        )
+
+    if resp.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many signup attempts. Please try again later.",
+        )
+
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Signup failed. Please check your details and try again.",
+    )
+
+
 class AuthService:
     """Handles signup, login, JWT verification, and DB-backed role lookup."""
 
@@ -49,9 +131,119 @@ class AuthService:
         name = req.name.strip()
 
         if self._settings.is_supabase_auth_configured and self._store.mode == "postgres":
-            url = f"{self._settings.supabase_url.rstrip('/')}/auth/v1/signup"
+            base_url = self._settings.supabase_url.strip().rstrip("/")
+            anon_key = self._settings.supabase_anon_key.strip()
+
+            if (
+                self._settings.auto_confirm_signups
+                and self._settings.is_supabase_service_role_configured
+            ):
+                service_key = self._settings.supabase_service_role_key.strip()
+                admin_url = f"{base_url}/auth/v1/admin/users"
+                admin_headers = {
+                    "apikey": service_key,
+                    "Authorization": f"Bearer {service_key}",
+                    "Content-Type": "application/json",
+                }
+                # SECURITY: Never forward client-supplied role or metadata.
+                # Keep user_metadata free of authorization claims; force fan role.
+                admin_payload = {
+                    "email": email,
+                    "password": req.password,
+                    "email_confirm": True,
+                    "user_metadata": {"name": name},
+                    "app_metadata": {"role": "fan"},
+                }
+                token_url = f"{base_url}/auth/v1/token?grant_type=password"
+                token_headers = {
+                    "apikey": anon_key,
+                    "Content-Type": "application/json",
+                }
+                token_payload = {"email": email, "password": req.password}
+
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        admin_resp = await client.post(
+                            admin_url, headers=admin_headers, json=admin_payload
+                        )
+                        if admin_resp.status_code >= 400:
+                            raise _map_supabase_signup_error(
+                                admin_resp, context="admin signup"
+                            )
+                        admin_data = _parse_json_dict(admin_resp)
+                        if admin_data is None:
+                            logger.warning("Supabase admin signup returned invalid JSON.")
+                            raise HTTPException(
+                                status_code=status.HTTP_502_BAD_GATEWAY,
+                                detail="Authentication service returned an invalid response.",
+                            )
+                        nested_user = admin_data.get("user")
+                        user_id = str(
+                            admin_data.get("id")
+                            or (
+                                nested_user.get("id")
+                                if isinstance(nested_user, dict)
+                                else ""
+                            )
+                            or ""
+                        ).strip()
+                        if not user_id:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="Signup succeeded without user ID.",
+                            )
+
+                        profile = await self._store.upsert_profile(
+                            user_id=user_id,
+                            email=email,
+                            name=name,
+                            role="fan",
+                        )
+                        # Re-fetch profile from DB to guarantee authoritative role
+                        db_profile = await self._store.get_profile_by_id(user_id)
+
+                        token_resp = await client.post(
+                            token_url, headers=token_headers, json=token_payload
+                        )
+                except HTTPException:
+                    raise
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Supabase auto-confirm signup request failed: %s",
+                        type(exc).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Authentication service is temporarily unavailable. Please try again.",
+                    ) from exc
+
+                if token_resp.status_code >= 400:
+                    logger.warning(
+                        "Supabase post-signup sign-in rejected (%s).",
+                        token_resp.status_code,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Account created, but automatic sign-in failed. Please try signing in.",
+                    )
+                token_data = _parse_json_dict(token_resp)
+                token = str((token_data or {}).get("access_token") or "")
+                if not token:
+                    logger.warning("Supabase post-signup sign-in missing access_token.")
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Account created, but automatic sign-in failed. Please try signing in.",
+                    )
+                return AuthResponse(token=token, user=db_profile or profile)
+
+            if self._settings.auto_confirm_signups:
+                logger.warning(
+                    "AUTO_CONFIRM_SIGNUPS is enabled, but SUPABASE_SERVICE_ROLE_KEY is not configured; falling back to standard signup."
+                )
+
+            url = f"{base_url}/auth/v1/signup"
             headers = {
-                "apikey": self._settings.supabase_anon_key,
+                "apikey": anon_key,
                 "Content-Type": "application/json",
             }
             payload = {
@@ -59,24 +251,33 @@ class AuthService:
                 "password": req.password,
                 "data": {"name": name},
             }
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                try:
-                    body = resp.json()
-                    upstream_msg = body.get("msg") or body.get("error_description") or ""
-                    logger.warning("Supabase signup rejected (%s): %s", resp.status_code, str(upstream_msg)[:200])
-                except Exception:
-                    logger.warning("Supabase signup rejected (%s).", resp.status_code)
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+            except httpx.HTTPError as exc:
+                logger.warning("Supabase signup request failed: %s", type(exc).__name__)
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Signup failed. Please check your details and try again.",
-                )
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Authentication service is temporarily unavailable. Please try again.",
+                ) from exc
+            if resp.status_code >= 400:
+                raise _map_supabase_signup_error(resp, context="signup")
 
-            data = resp.json()
-            supa_user = data.get("user") or {}
-            user_id = supa_user.get("id")
-            token = data.get("access_token") or ""
+            data = _parse_json_dict(resp)
+            if data is None:
+                logger.warning("Supabase signup returned invalid JSON.")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Authentication service returned an invalid response.",
+                )
+            nested_user = data.get("user")
+            supa_user = (
+                nested_user
+                if isinstance(nested_user, dict)
+                else (data if data.get("id") else {})
+            )
+            user_id = str(supa_user.get("id") or "").strip()
+            token = str(data.get("access_token") or "")
             if not user_id:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,

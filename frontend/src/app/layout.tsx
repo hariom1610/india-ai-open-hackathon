@@ -1,6 +1,22 @@
 import type { Metadata, Viewport } from "next";
+import { DM_Sans, IBM_Plex_Mono } from "next/font/google";
+import { MotionProvider } from "@/components/MotionProvider";
 import { ServiceWorkerRegister } from "@/components/ServiceWorkerRegister";
 import "./globals.css";
+
+const dmSans = DM_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-dm-sans",
+  display: "swap",
+});
+
+const ibmPlexMono = IBM_Plex_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500", "600"],
+  variable: "--font-ibm-plex-mono",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   title: "Krikbuzz Live — Real-Time Cricket Companion",
@@ -33,10 +49,12 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body className="antialiased bg-canvas text-ink selection:bg-primary-tint selection:text-ink">
-        <ServiceWorkerRegister />
-        <div>{children}</div>
+    <html lang="en" className={`${dmSans.variable} ${ibmPlexMono.variable}`}>
+      <body className="antialiased font-sans bg-canvas text-ink selection:bg-primary-tint selection:text-ink">
+        <MotionProvider>
+          <ServiceWorkerRegister />
+          <div>{children}</div>
+        </MotionProvider>
       </body>
     </html>
   );

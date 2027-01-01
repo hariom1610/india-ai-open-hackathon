@@ -1,9 +1,20 @@
 "use client";
 
-import { Bell, BellOff, LogIn, LogOut, ShieldCheck, Wifi, WifiOff, RefreshCw } from "lucide-react";
+import {
+  Bell,
+  BellOff,
+  LogIn,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
+import { SlidingNumber } from "@/components/motion-primitives/sliding-number";
+import { TextMorph } from "@/components/motion-primitives/text-morph";
 import { getBallBadge } from "@/lib/ballFormat";
 import type { Ball, ConnectionStatus, Scoreboard, UserProfile } from "@/lib/types";
-import { AnimatedNumber, TextEffect, TextMorph } from "./motion";
+import { OnceTextEffect } from "./OnceTextEffect";
 
 interface ScoreboardHeaderProps {
   scoreboard: Scoreboard | null;
@@ -17,15 +28,18 @@ interface ScoreboardHeaderProps {
   isLoading: boolean;
 }
 
-function StatusPill({ status }: { status: ConnectionStatus }) {
+function StatusBadge({ status }: { status: ConnectionStatus }) {
   if (status === "live") {
     return (
       <span
-        className="inline-flex items-center gap-1.5 rounded-full border border-primary-line bg-primary-tint px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-primary"
+        className="inline-flex items-center gap-1.5 rounded-md border border-primary-line bg-primary-tint px-2 py-0.5 text-[11px] font-medium text-primary"
         aria-label="Connection status: Live"
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-        <Wifi className="h-3 w-3 hidden sm:inline" aria-hidden="true" />
+        <span
+          className="kb-live-dot h-1.5 w-1.5 rounded-full bg-primary"
+          aria-hidden="true"
+        />
+        <Wifi className="hidden h-3 w-3 sm:inline" strokeWidth={1.75} aria-hidden="true" />
         <TextMorph>Live</TextMorph>
       </span>
     );
@@ -34,10 +48,10 @@ function StatusPill({ status }: { status: ConnectionStatus }) {
   if (status === "reconnecting") {
     return (
       <span
-        className="inline-flex items-center gap-1.5 rounded-full border border-six-line bg-six-tint px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-six"
+        className="inline-flex items-center gap-1.5 rounded-md border border-six-line bg-six-tint px-2 py-0.5 text-[11px] font-medium text-six"
         aria-label="Connection status: Reconnecting"
       >
-        <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+        <RefreshCw className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
         <TextMorph>Reconnecting</TextMorph>
       </span>
     );
@@ -45,10 +59,10 @@ function StatusPill({ status }: { status: ConnectionStatus }) {
 
   return (
     <span
-      className="inline-flex items-center gap-1.5 rounded-full border border-wicket-line bg-wicket-tint px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-wicket"
+      className="inline-flex items-center gap-1.5 rounded-md border border-wicket-line bg-wicket-tint px-2 py-0.5 text-[11px] font-medium text-wicket"
       aria-label="Connection status: Offline"
     >
-      <WifiOff className="h-3 w-3" aria-hidden="true" />
+      <WifiOff className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
       <TextMorph>Offline</TextMorph>
     </span>
   );
@@ -69,7 +83,7 @@ export function ScoreboardHeader({
 
   const scoreAnnouncement = scoreboard
     ? `${scoreboard.batting_team} ${scoreboard.runs} for ${scoreboard.wickets} in ${scoreboard.overs} overs. Current run rate ${scoreboard.run_rate.toFixed(2)}.`
-    : "Waiting for live match score.";
+    : "Waiting for live match score";
 
   return (
     <header className="kb-header sticky top-0 z-30">
@@ -77,92 +91,91 @@ export function ScoreboardHeader({
         {scoreAnnouncement}
       </div>
 
-      <div className="mx-auto max-w-5xl px-3 py-3 sm:px-6 sm:py-3.5">
-        {/* Top bar: Brand, Status Pill, Alerts & Auth */}
+      <div className="mx-auto w-full max-w-[1440px] px-4 py-3 sm:px-6 lg:px-8">
+        {/* Top bar: Brand, Status, Alerts & Auth */}
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary text-on-accent font-extrabold text-sm tracking-tight">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-sm font-semibold tracking-tight text-on-accent">
               KB
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <TextEffect
+                <OnceTextEffect
                   as="h1"
                   onceKey="brand-title"
-                  className="truncate text-sm font-bold tracking-tight text-ink sm:text-base"
+                  className="truncate text-[15px] font-semibold tracking-tight text-ink sm:text-base"
                 >
                   Krikbuzz Live
-                </TextEffect>
-                <StatusPill status={connectionStatus} />
-                <span className="rounded-full border border-line bg-surface-subtle px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                </OnceTextEffect>
+                <StatusBadge status={connectionStatus} />
+                <span className="hidden rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] font-normal text-muted sm:inline-flex">
                   Simulated
                 </span>
               </div>
-              <p className="truncate text-[11px] text-muted">
+              <p className="truncate text-xs text-muted">
                 {scoreboard
                   ? `${scoreboard.team_a} vs ${scoreboard.team_b} · Innings ${scoreboard.innings}`
-                  : "T20 Match Centre"}
+                  : "T20 match centre"}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={onToggleWicketAlerts}
               aria-pressed={wicketAlertsEnabled}
               title={
                 wicketAlertsEnabled
-                  ? "Wicket Alerts enabled"
-                  : "Enable Wicket Alerts"
+                  ? "Wicket alerts enabled"
+                  : "Enable wicket alerts"
               }
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 wicketAlertsEnabled
                   ? "border-primary-line bg-primary-tint text-primary"
-                  : "border-line bg-surface text-muted hover:text-ink hover:bg-surface-subtle"
+                  : "border-line bg-surface text-muted hover:bg-surface-subtle hover:text-ink"
               }`}
             >
               {wicketAlertsEnabled ? (
-                <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                <Bell className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
               ) : (
-                <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+                <BellOff className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
               )}
               <span className="hidden sm:inline">
-                <TextMorph>
-                  {wicketAlertsEnabled ? "Alerts On" : "Alerts"}
-                </TextMorph>
+                <TextMorph>{wicketAlertsEnabled ? "Alerts on" : "Alerts"}</TextMorph>
               </span>
             </button>
 
             {user ? (
-              <div className="flex items-center gap-1.5">
-                <span className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-line bg-surface-subtle px-2.5 py-1.5 text-xs font-medium text-ink">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <span className="hidden h-9 items-center gap-1.5 rounded-lg border border-line bg-surface-subtle px-3 text-xs font-medium text-ink md:inline-flex">
                   {user.role === "admin" && (
                     <ShieldCheck
-                      className="h-3.5 w-3.5 text-primary"
+                      className="h-4 w-4 text-primary"
+                      strokeWidth={1.5}
                       aria-hidden="true"
                     />
                   )}
-                  <span className="max-w-[110px] truncate">{user.name}</span>
+                  <span className="max-w-[140px] truncate">{user.name}</span>
                 </span>
                 <button
                   type="button"
                   onClick={onLogout}
                   title="Sign out"
                   aria-label="Sign out"
-                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-muted transition hover:border-wicket-line hover:text-wicket"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-muted transition-colors duration-150 hover:border-wicket-line hover:text-wicket"
                 >
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden md:inline">Sign out</span>
+                  <LogOut className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+                  <span className="hidden sm:inline">Sign out</span>
                 </button>
               </div>
             ) : (
               <button
                 type="button"
                 onClick={onOpenAuth}
-                className="kb-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                className="kb-btn-primary inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium"
               >
-                <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                <LogIn className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
                 <span>Sign in</span>
               </button>
             )}
@@ -170,54 +183,54 @@ export function ScoreboardHeader({
         </div>
 
         {/* Main Score Row + Last 6 Balls */}
-        <div className="mt-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between border-t border-line pt-3">
+        <div className="mt-3 flex flex-col gap-3 border-t border-line pt-3 sm:flex-row sm:items-center sm:justify-between">
           {scoreboard ? (
-            <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1.5">
-              <div className="flex items-baseline gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-primary">
+            <div className="flex flex-wrap items-baseline gap-x-5 gap-y-2">
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-sm font-medium text-primary">
                   {scoreboard.batting_team}
                 </span>
-                <span className="text-3xl font-extrabold tracking-tight text-ink tabular-nums sm:text-4xl">
-                  <AnimatedNumber value={scoreboard.runs} />
-                  <span className="mx-0.5 text-muted font-semibold">/</span>
-                  <AnimatedNumber value={scoreboard.wickets} />
+                <span className="inline-flex items-baseline text-3xl font-semibold tracking-tight text-ink tabular-nums sm:text-[34px]">
+                  <SlidingNumber value={scoreboard.runs} />
+                  <span className="mx-0.5 font-normal text-muted">/</span>
+                  <SlidingNumber value={scoreboard.wickets} />
                 </span>
-                <span className="text-sm font-medium text-muted tabular-nums">
-                  ({scoreboard.overs} ov)
+                <span className="text-sm font-normal text-muted tabular-nums">
+                  {scoreboard.overs} ov
                 </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs text-ink tabular-nums">
-                <span className="rounded-md border border-line bg-surface-subtle px-2.5 py-0.5">
-                  CRR{" "}
-                  <strong>
-                    <AnimatedNumber value={scoreboard.run_rate} decimals={2} />
-                  </strong>
+                <span className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2.5 py-1">
+                  <span className="text-muted">CRR</span>
+                  <span className="font-medium text-ink">
+                    <SlidingNumber value={scoreboard.run_rate} decimals={2} />
+                  </span>
                 </span>
                 {scoreboard.target != null && (
-                  <span className="rounded-md border border-four-line bg-four-tint px-2.5 py-0.5 text-four">
-                    Target{" "}
-                    <strong>
-                      <AnimatedNumber value={scoreboard.target} />
-                    </strong>
+                  <span className="inline-flex items-center gap-1 rounded-md border border-four-line bg-four-tint px-2.5 py-1 text-four">
+                    <span>Target</span>
+                    <span className="font-medium">
+                      <SlidingNumber value={scoreboard.target} />
+                    </span>
                   </span>
                 )}
                 {scoreboard.required_run_rate != null &&
                   scoreboard.status !== "completed" && (
-                    <span className="rounded-md border border-six-line bg-six-tint px-2.5 py-0.5 text-six">
-                      RRR{" "}
-                      <strong>
-                        <AnimatedNumber
+                    <span className="inline-flex items-center gap-1 rounded-md border border-six-line bg-six-tint px-2.5 py-1 text-six">
+                      <span>RRR</span>
+                      <span className="font-medium">
+                        <SlidingNumber
                           value={scoreboard.required_run_rate}
                           decimals={2}
                         />
-                      </strong>
+                      </span>
                     </span>
                   )}
                 {scoreboard.status === "completed" && scoreboard.result && (
                   <span
                     role="status"
-                    className="rounded-md border border-primary-line bg-primary-tint px-2.5 py-0.5 font-semibold text-primary"
+                    className="rounded-md border border-primary-line bg-primary-tint px-2.5 py-1 font-medium text-primary"
                   >
                     {scoreboard.result}
                   </span>
@@ -225,25 +238,25 @@ export function ScoreboardHeader({
               </div>
             </div>
           ) : isLoading ? (
-            <div className="flex items-center gap-3 animate-pulse">
-              <div className="h-8 w-28 rounded-md bg-surface-subtle border border-line" />
-              <div className="h-5 w-20 rounded-md bg-surface-subtle border border-line" />
-              <div className="h-5 w-16 rounded-md bg-surface-subtle border border-line" />
+            <div className="flex items-center gap-3">
+              <div className="h-8 w-28 rounded-lg border border-line bg-surface-subtle" />
+              <div className="h-6 w-20 rounded-md border border-line bg-surface-subtle" />
+              <div className="h-6 w-16 rounded-md border border-line bg-surface-subtle" />
             </div>
           ) : (
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-bold text-ink tabular-nums">
+            <div className="flex items-baseline gap-2.5">
+              <span className="text-2xl font-semibold text-ink tabular-nums">
                 0/0
               </span>
               <span className="text-xs text-muted">
-                Waiting for first delivery...
+                Waiting for first delivery
               </span>
             </div>
           )}
 
           {/* Last 6 balls strip */}
-          <div className="flex items-center gap-2 overflow-x-auto">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted shrink-0">
+          <div className="flex items-center gap-2.5 overflow-x-auto pb-0.5 sm:pb-0">
+            <span className="shrink-0 text-xs font-normal text-muted">
               Last 6
             </span>
             <div
@@ -258,7 +271,7 @@ export function ScoreboardHeader({
                       key={ball.seq}
                       title={`${ball.over_num}.${ball.ball_in_over} — ${badge.ariaLabel}`}
                       aria-label={`${ball.over_num}.${ball.ball_in_over} ${badge.ariaLabel}`}
-                      className={`inline-flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-xs font-bold tabular-nums ${badge.className}`}
+                      className={`inline-flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums ${badge.className}`}
                     >
                       {badge.label}
                     </span>

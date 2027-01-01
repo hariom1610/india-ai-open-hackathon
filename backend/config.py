@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     supabase_anon_key: str = ""
     supabase_service_role_key: str = ""
     supabase_jwt_secret: str = ""
+    auto_confirm_signups: bool = True
     database_url: str = ""
 
     # Redis
@@ -35,7 +36,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     small_model_name: str = "gemini-3.1-flash-lite"
     mid_model_name: str = "gemini-3.5-flash-lite"
-    big_model_name: str = "helium"
+    big_model_name: str = "gemini-helium"
 
     # Seed Admin Account (optional, never hardcoded)
     admin_email: str = ""
@@ -45,11 +46,13 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     require_shared_store: bool = False
     trusted_proxy_ips: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-    simulator_interval_seconds: float = Field(default=2.5, gt=0.1, le=30.0)
+    simulator_interval_seconds: float = Field(default=2.0, gt=0.1, le=30.0)
     simulator_auto_start: bool = True
     simulator_lock_ttl_ms: int = 8000
     max_ws_message_bytes: int = 4096
-    ws_max_connections_per_ip: int = Field(default=25, ge=1, le=5000)
+    ws_max_connections_per_ip: int = Field(default=200, ge=1, le=5000)
+    viewer_ttl_seconds: int = Field(default=60, ge=5, le=3600)
+    viewer_heartbeat_interval_seconds: float = Field(default=20.0, gt=0.0, le=600.0)
     chat_rate_limit_count: int = 5
     chat_rate_limit_window_seconds: int = 10
     ask_rate_limit_count: int = 10
@@ -87,6 +90,11 @@ class Settings(BaseSettings):
             and "your-project-ref" not in url
             and "your-supabase-" not in key
         )
+
+    @property
+    def is_supabase_service_role_configured(self) -> bool:
+        key = self.supabase_service_role_key.strip()
+        return bool(key) and "your-supabase-" not in key
 
     @property
     def is_jwt_secret_configured(self) -> bool:

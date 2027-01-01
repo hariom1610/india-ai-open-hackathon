@@ -8,7 +8,7 @@ import logging
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,11 +18,17 @@ from fastapi.responses import JSONResponse
 
 from backend.ai_service import AIService
 from backend.auth import AuthService, get_current_user, require_admin
+from backend.ball_cache import CurrentGameBallCache
 from backend.config import Settings, get_settings
-from backend.cricket import MAX_OVERS_PER_INNINGS, compute_match_stats, compute_scoreboard
+from backend.cricket import (
+    MAX_OVERS_PER_INNINGS,
+    IncrementalScoreboard,
+    compute_match_stats,
+    compute_scoreboard,
+)
 from backend.llm_limiter import LLMRateLimiter
 from backend.redis_hub import RedisHub
-from backend.simulator import BallSimulator
+from backend.simulator import BallSimulator, sanitize_public_leaderboard_entries
 from backend.store import DuplicatePredictionError, StoreProtocol, create_store
 from shared.contracts import (
     AdminMetricsResponse,
@@ -48,6 +54,7 @@ from shared.contracts import (
     WsBallEvent,
     WsChatMessageEvent,
     WsErrorEvent,
+    WsReplayCompleteEvent,
 )
 
 logging.basicConfig(
@@ -58,6 +65,46 @@ logger = logging.getLogger(__name__)
 
 _MATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _MAX_SINCE_SEQ = 10_000_000
+
+
+def sanitize_ws_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Strip private user_ids from public WebSocket leaderboard_update events."""
+    if event.get("type") != "leaderboard_update":
+        return event
+    raw_lb = event.get("leaderboard")
+    if not isinstance(raw_lb, list):
+        return event
+    sanitized_lb = [
+        {k: v for k, v in entry.items() if k != "user_id"} | {"is_self": False}
+        if isinstance(entry, dict)
+        else entry
+        for entry in raw_lb
+    ]
+    return {**event, "leaderboard": sanitized_lb}
+
+
+async def run_viewer_heartbeat(
+    hub: RedisHub,
+    match_id: str,
+    conn_id: str,
+    interval_seconds: float,
+    ttl_seconds: int,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Refresh viewer presence on an interval while the WebSocket stays open."""
+    while True:
+        await sleep_fn(interval_seconds)
+        try:
+            await hub.register_viewer(match_id, conn_id, ttl_seconds=ttl_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Viewer heartbeat refresh failed for match=%s conn=%s: %s",
+                match_id,
+                conn_id,
+                exc,
+            )
 
 
 def _is_trusted_proxy(peer_host: str, trusted_proxies: set[str]) -> bool:
@@ -107,6 +154,37 @@ def resolve_client_ip(
     return peer_host or "unknown"
 
 
+async def _load_current_game_balls(
+    store: StoreProtocol,
+    ball_cache: CurrentGameBallCache,
+    match: Any,
+    *,
+    pre_query_last_seq: int | None = None,
+) -> tuple[list[Any], int]:
+    """Return (current_game_balls, observed_last_seq) using the in-memory ball cache."""
+    observed_last_seq = (
+        pre_query_last_seq
+        if pre_query_last_seq is not None
+        else await store.get_last_seq(match.id)
+    )
+    cached = ball_cache.get_current_game_balls(
+        match.id, match.current_game_no, observed_last_seq
+    )
+    if cached is not None:
+        return cached, observed_last_seq
+
+    version = ball_cache.get_version(match.id)
+    balls = await store.get_game_balls(match.id, match.current_game_no)
+    ball_cache.set_game_balls(
+        match.id,
+        match.current_game_no,
+        balls,
+        expected_version=version,
+        observed_last_seq=observed_last_seq,
+    )
+    return balls, observed_last_seq
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -130,6 +208,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "Multi-server mode (REQUIRE_SHARED_STORE=true) requires a reachable Redis server (REDIS_URL)."
             )
 
+        ball_cache = CurrentGameBallCache()
+        hub.set_cache_hooks(
+            on_event=ball_cache.apply_event,
+            on_invalidate=ball_cache.invalidate,
+        )
+
         limiter = LLMRateLimiter(
             small_model=settings.small_model_name,
             mid_model=settings.mid_model_name,
@@ -144,17 +228,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             store=store,
             hub=hub,
             ai_service=ai_service,
+            ball_cache=ball_cache,
         )
 
         app.state.settings = settings
         app.state.store = store
         app.state.hub = hub
+        app.state.ball_cache = ball_cache
         app.state.limiter = limiter
         app.state.ai_service = ai_service
         app.state.auth_service = auth_service
         app.state.simulator = simulator
 
         await simulator.recover_unscored_predictions("demo")
+        await simulator.recover_completed_match("demo")
 
         if settings.simulator_auto_start:
             await simulator.start("demo")
@@ -170,6 +257,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         finally:
             await simulator.stop_all()
             await hub.close()
+            ball_cache.clear()
             await store.close()
 
     app = FastAPI(
@@ -262,11 +350,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get("/api/matches/{match_id}/scoreboard", response_model=Scoreboard)
     async def get_match_scoreboard(match_id: str, request: Request) -> Scoreboard:
         store: StoreProtocol = request.app.state.store
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        balls = await store.get_all_balls(match_id)
-        return compute_scoreboard(match, balls)
+        balls, last_seq = await _load_current_game_balls(store, ball_cache, match)
+        return compute_scoreboard(match, balls, last_seq_override=last_seq)
 
     @app.get("/api/matches/{match_id}/summaries")
     async def get_match_summaries(match_id: str, request: Request) -> dict[str, Any]:
@@ -274,7 +363,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        summaries = await store.get_innings_summaries(match_id)
+        summaries = await store.get_innings_summaries(
+            match_id, game_no=match.current_game_no
+        )
         sanitized = []
         for s in summaries:
             hl = s.get("highlights")
@@ -302,35 +393,48 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        if match.status == "completed":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Prediction locked: match has already completed.",
-            )
         if payload.over >= MAX_OVERS_PER_INNINGS:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Over must be between 0 and {MAX_OVERS_PER_INNINGS - 1}.",
             )
 
-        balls = await store.get_all_balls(match_id)
-        # Lock predictions once any ball in that (innings, over_num) has been bowled
-        # or if that innings has already progressed past the requested over.
-        if balls:
-            current_innings = balls[-1].innings
-            if payload.innings < current_innings:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Prediction locked: innings has already completed.",
-                )
-            inn_balls = [b for b in balls if b.innings == payload.innings]
-            if inn_balls:
-                max_over_started = max(b.over_num for b in inn_balls)
-                if payload.over <= max_over_started:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"Prediction locked: over {payload.over} has already started.",
-                    )
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
+        balls, _ = await _load_current_game_balls(store, ball_cache, match)
+        scoreboard = compute_scoreboard(match, balls)
+        if match.status == "completed" or scoreboard.status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prediction locked: match has already completed.",
+            )
+
+        open_innings = scoreboard.open_prediction_innings
+        open_over = scoreboard.open_prediction_over
+        if (
+            not scoreboard.predictions_open
+            or open_innings is None
+            or open_over is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Predictions are closed for this match.",
+            )
+
+        if payload.innings < open_innings:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prediction locked: innings has already completed.",
+            )
+        if payload.innings == open_innings and payload.over < open_over:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Prediction locked: over {payload.over} has already started.",
+            )
+        if payload.innings != open_innings or payload.over != open_over:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only Innings {open_innings}, Over {open_over} is open for prediction right now.",
+            )
 
         try:
             return await store.create_prediction(
@@ -339,6 +443,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 innings=payload.innings,
                 over_num=payload.over,
                 bucket=payload.bucket,
+                game_no=match.current_game_no,
             )
         except DuplicatePredictionError as exc:
             raise HTTPException(
@@ -356,7 +461,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        preds = await store.get_user_predictions(match_id, user.id)
+        preds = await store.get_user_predictions(
+            match_id, user.id, game_no=match.current_game_no
+        )
         return {"match_id": match_id, "predictions": preds}
 
     async def _sanitize_public_leaderboard(
@@ -370,17 +477,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 current_user_id = u.id
             except HTTPException:
                 pass
-        return [
-            LeaderboardEntry(
-                rank=e.rank,
-                user_id=None,
-                user_name=e.user_name,
-                points=e.points,
-                predictions_scored=e.predictions_scored,
-                is_self=bool(current_user_id and e.user_id == current_user_id),
-            )
-            for e in entries
-        ]
+        return sanitize_public_leaderboard_entries(entries, current_user_id=current_user_id)
 
     @app.get("/api/leaderboard", response_model=LeaderboardResponse, response_model_exclude_none=True)
     async def get_all_time_leaderboard(request: Request) -> LeaderboardResponse:
@@ -395,7 +492,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         match = await store.get_match(match_id)
         if not match:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-        entries = await store.get_leaderboard(match_id)
+        entries = await store.get_leaderboard(match_id, game_no=match.current_game_no)
         sanitized = await _sanitize_public_leaderboard(entries, request)
         return LeaderboardResponse(match_id=match_id, leaderboard=sanitized)
 
@@ -580,7 +677,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after_sec)},
             )
 
-        balls = await store.get_all_balls(match_id)
+        ball_cache: CurrentGameBallCache = request.app.state.ball_cache
+        balls, _ = await _load_current_game_balls(store, ball_cache, match)
         stats = compute_match_stats(match, balls)
         res = await ai_service.ask_match(payload.question.strip(), stats)
         return AskResponse(answer=res.answer, grounded=res.grounded, model_tier=None)
@@ -643,7 +741,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if outcome in ("0", "1", "2", "3", "4", "6", "W"):
             ev = await simulator.emit_single_ball(match_id, forced_outcome=outcome)
             if ev is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+                if await store.get_match(match_id) is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Simulator is busy emitting another delivery. Please retry.",
+                )
             label = "Wicket (W)" if outcome == "W" else f"{outcome} run(s)"
             return SimulateResponse(
                 status="ok",
@@ -679,6 +782,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         settings: Settings = websocket.app.state.settings
         store: StoreProtocol = websocket.app.state.store
         hub: RedisHub = websocket.app.state.hub
+        ball_cache: CurrentGameBallCache = websocket.app.state.ball_cache
 
         if not matchId or not _MATCH_ID_RE.match(matchId.strip()):
             err = WsErrorEvent(code="invalid_match_id", message="matchId must be 1-64 alphanumeric, dash, or underscore characters.")
@@ -712,58 +816,50 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             await websocket.close(code=1008)
             return
 
-        match = await store.get_match(match_id)
-        if not match:
-            err = WsErrorEvent(code="not_found", message=f"Match '{match_id}' not found.")
-            await websocket.send_json(err.model_dump())
-            await websocket.close(code=1008)
-            return
-
         ws_conns_by_ip[client_ip] += 1
         viewer_conn_id = f"ws-{uuid.uuid4().hex[:12]}"
-        await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=60)
+        registered_viewer = False
+        heartbeat_task: asyncio.Task[None] | None = None
         last_sent_seq = since_seq
 
         try:
+            match = await store.get_match(match_id)
+            if not match:
+                err = WsErrorEvent(code="not_found", message=f"Match '{match_id}' not found.")
+                await websocket.send_json(err.model_dump())
+                await websocket.close(code=1008)
+                return
+
+            viewer_ttl = settings.viewer_ttl_seconds
+            heartbeat_interval = settings.viewer_heartbeat_interval_seconds
+            heartbeat_sleep = getattr(
+                websocket.app.state, "viewer_heartbeat_sleep", asyncio.sleep
+            )
+            await hub.register_viewer(match_id, viewer_conn_id, ttl_seconds=viewer_ttl)
+            registered_viewer = True
+            heartbeat_task = asyncio.create_task(
+                run_viewer_heartbeat(
+                    hub=hub,
+                    match_id=match_id,
+                    conn_id=viewer_conn_id,
+                    interval_seconds=heartbeat_interval,
+                    ttl_seconds=viewer_ttl,
+                    sleep_fn=heartbeat_sleep,
+                )
+            )
             # Step 1 & 2: Subscribe FIRST and buffer all incoming events into `queue`
             async with hub.subscribe(match_id) as queue:
-                # Step 3: Query authoritative store for seq > since ORDER BY seq ASC
-                all_balls = await store.get_all_balls(match_id)
-                replay_prefix = [b for b in all_balls if b.seq <= since_seq]
-                replay_balls = [b for b in all_balls if b.seq > since_seq]
+                # Step 3: Query authoritative store.
+                # since=0 replays the current game only; since>0 replays every retained ball after since.
+                current_match = await store.get_match(match_id) or match
+                pre_query_last_seq = await store.get_last_seq(match_id)
 
-                running_balls = list(replay_prefix)
-                for ball in replay_balls:
-                    running_balls.append(ball)
-                    sb = compute_scoreboard(match, running_balls)
-                    ev = WsBallEvent(
-                        type="ball",
-                        match_id=match_id,
-                        seq=ball.seq,
-                        innings=ball.innings,
-                        over_num=ball.over_num,
-                        ball_in_over=ball.ball_in_over,
-                        is_legal=ball.is_legal,
-                        runs=ball.runs,
-                        extras=ball.extras,
-                        extra_type=ball.extra_type,
-                        is_wicket=ball.is_wicket,
-                        wicket_type=ball.wicket_type,
-                        batter=ball.batter,
-                        bowler=ball.bowler,
-                        commentary=ball.commentary,
-                        created_at=ball.created_at,
-                        scoreboard=sb,
-                    )
-                    await websocket.send_json(ev.model_dump())
-                    last_sent_seq = max(last_sent_seq, ball.seq)
-
-                async def _send_ball_from_record(ball: Any, running_balls: list[Any]) -> None:
+                async def _send_ball_event(ball: Any, sb: Scoreboard) -> None:
                     nonlocal last_sent_seq
-                    sb = compute_scoreboard(match, running_balls)
                     ev = WsBallEvent(
                         type="ball",
                         match_id=match_id,
+                        game_no=ball.game_no,
                         seq=ball.seq,
                         innings=ball.innings,
                         over_num=ball.over_num,
@@ -783,54 +879,155 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     await websocket.send_json(ev.model_dump())
                     last_sent_seq = max(last_sent_seq, ball.seq)
 
-                async def _resync_from_store() -> None:
-                    current_balls = await store.get_all_balls(match_id)
-                    prefix = [b for b in current_balls if b.seq <= last_sent_seq]
-                    missing = [b for b in current_balls if b.seq > last_sent_seq]
-                    running = list(prefix)
-                    for ball in missing:
-                        running.append(ball)
-                        await _send_ball_from_record(ball, running)
+                async def _replay_with_incremental_scoreboard(
+                    match_obj: Any,
+                    prefix_balls: list[Any],
+                    balls_to_send: list[Any],
+                ) -> None:
+                    trackers_by_game: dict[int, IncrementalScoreboard] = {}
+
+                    def _tracker_for(game_no: int) -> IncrementalScoreboard:
+                        tracker = trackers_by_game.get(game_no)
+                        if tracker is None:
+                            tracker = IncrementalScoreboard(match_obj, game_no=game_no)
+                            trackers_by_game[game_no] = tracker
+                        return tracker
+
+                    for b in prefix_balls:
+                        _tracker_for(b.game_no).apply_ball(b)
+                    for ball in balls_to_send:
+                        tracker = _tracker_for(ball.game_no)
+                        tracker.apply_ball(ball)
+                        sb = tracker.snapshot(last_seq_override=ball.seq)
+                        await _send_ball_event(ball, sb)
+
+                if since_seq == 0:
+                    replay_balls, _ = await _load_current_game_balls(
+                        store,
+                        ball_cache,
+                        current_match,
+                        pre_query_last_seq=pre_query_last_seq,
+                    )
+                    tracker = IncrementalScoreboard(
+                        current_match, game_no=current_match.current_game_no
+                    )
+                    for ball in replay_balls:
+                        tracker.apply_ball(ball)
+                        await _send_ball_event(
+                            ball, tracker.snapshot(last_seq_override=ball.seq)
+                        )
+                    if not replay_balls:
+                        last_sent_seq = max(last_sent_seq, pre_query_last_seq)
+                else:
+                    covered = ball_cache.get_balls_since_if_covered(
+                        match_id,
+                        current_match.current_game_no,
+                        pre_query_last_seq,
+                        since_seq,
+                    )
+                    if covered is not None:
+                        prefix_balls, replay_balls = covered
+                    else:
+                        version = ball_cache.get_version(match_id)
+                        all_balls = await store.get_balls_since(match_id, 0)
+                        ball_cache.set_game_balls(
+                            match_id,
+                            current_match.current_game_no,
+                            all_balls,
+                            expected_version=version,
+                            observed_last_seq=pre_query_last_seq,
+                        )
+                        prefix_balls = []
+                        replay_balls = []
+                        for b in all_balls:
+                            if b.seq <= since_seq:
+                                prefix_balls.append(b)
+                            else:
+                                replay_balls.append(b)
+                    await _replay_with_incremental_scoreboard(
+                        current_match, prefix_balls, replay_balls
+                    )
+
+                async def _resync_from_store(reason: str = "") -> None:
+                    if reason == "redis_reconnected":
+                        ball_cache.invalidate(match_id)
+                    resync_match = await store.get_match(match_id) or current_match
+                    version = ball_cache.get_version(match_id)
+                    resync_last_seq = await store.get_last_seq(match_id)
+                    all_current = await store.get_balls_since(match_id, 0)
+                    ball_cache.set_game_balls(
+                        match_id,
+                        resync_match.current_game_no,
+                        all_current,
+                        expected_version=version,
+                        observed_last_seq=resync_last_seq,
+                    )
+                    prefix: list[Any] = []
+                    missing: list[Any] = []
+                    for b in all_current:
+                        if b.seq <= last_sent_seq:
+                            prefix.append(b)
+                        else:
+                            missing.append(b)
+                    await _replay_with_incremental_scoreboard(
+                        resync_match, prefix, missing
+                    )
 
                 # Step 4: Drain buffered events with strict ball seq dedup
                 while not queue.empty():
                     event = queue.get_nowait()
                     if event.get("type") == "_resync":
-                        await _resync_from_store()
+                        await _resync_from_store(str(event.get("reason") or ""))
                         continue
                     if event.get("type") == "ball":
                         ev_seq = int(event.get("seq", 0))
                         if ev_seq <= last_sent_seq:
                             continue
                         last_sent_seq = ev_seq
-                    await websocket.send_json(event)
+                    await websocket.send_json(sanitize_ws_event(event))
+
+                # Signal end of replay/buffer drain so clients only animate
+                # and trigger alerts for genuine live events arriving afterward.
+                replay_done = WsReplayCompleteEvent(
+                    type="replay_complete",
+                    match_id=match_id,
+                    game_no=current_match.current_game_no,
+                    last_seq=last_sent_seq,
+                )
+                await websocket.send_json(replay_done.model_dump())
 
                 # Step 5: Stream live events + watch client disconnect / frame size
                 async def _recv_guard() -> None:
-                    while True:
-                        msg = await websocket.receive_text()
-                        if len(msg.encode("utf-8")) > settings.max_ws_message_bytes:
-                            err_ev = WsErrorEvent(
-                                code="message_too_large",
-                                message="Incoming WebSocket frame exceeds max allowed size.",
-                            )
-                            await websocket.send_json(err_ev.model_dump())
-                            await websocket.close(code=1009)
-                            return
+                    try:
+                        while True:
+                            msg = await websocket.receive_text()
+                            if len(msg.encode("utf-8")) > settings.max_ws_message_bytes:
+                                err_ev = WsErrorEvent(
+                                    code="message_too_large",
+                                    message="Incoming WebSocket frame exceeds max allowed size.",
+                                )
+                                await websocket.send_json(err_ev.model_dump())
+                                await websocket.close(code=1009)
+                                return
+                    except WebSocketDisconnect:
+                        return
 
                 async def _send_live() -> None:
                     nonlocal last_sent_seq
-                    while True:
-                        event = await queue.get()
-                        if event.get("type") == "_resync":
-                            await _resync_from_store()
-                            continue
-                        if event.get("type") == "ball":
-                            ev_seq = int(event.get("seq", 0))
-                            if ev_seq <= last_sent_seq:
+                    try:
+                        while True:
+                            event = await queue.get()
+                            if event.get("type") == "_resync":
+                                await _resync_from_store(str(event.get("reason") or ""))
                                 continue
-                            last_sent_seq = ev_seq
-                        await websocket.send_json(event)
+                            if event.get("type") == "ball":
+                                ev_seq = int(event.get("seq", 0))
+                                if ev_seq <= last_sent_seq:
+                                    continue
+                                last_sent_seq = ev_seq
+                            await websocket.send_json(sanitize_ws_event(event))
+                    except WebSocketDisconnect:
+                        return
 
                 recv_task = asyncio.create_task(_recv_guard())
                 send_task = asyncio.create_task(_send_live())
@@ -841,8 +1038,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     )
                     for task in pending:
                         task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    if pending:
+                        await asyncio.wait(pending)
                     for task in done:
+                        if task.cancelled():
+                            continue
                         exc = task.exception()
                         if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
                             raise exc
@@ -859,7 +1059,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
         finally:
-            await hub.remove_viewer(match_id, viewer_conn_id)
+            if heartbeat_task is not None:
+                if not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Viewer heartbeat task ended with error for %s (%s): %s",
+                        match_id,
+                        viewer_conn_id,
+                        exc,
+                    )
+            if registered_viewer:
+                await hub.remove_viewer(match_id, viewer_conn_id)
             if ws_conns_by_ip[client_ip] <= 1:
                 ws_conns_by_ip.pop(client_ip, None)
             else:

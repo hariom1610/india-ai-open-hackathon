@@ -67,29 +67,36 @@ def test_p4_8_zero_viewers_means_zero_ai_calls():
             ai_calls.append("commentary")
             return "AI commentary!"
 
+        async def spy_batch_commentary(balls):
+            ai_calls.append(f"batch:{len(balls)}")
+            return {b.seq: f"AI line {b.seq}" for b in balls}
+
         async def spy_summary(innings, stats):
             ai_calls.append("summary")
             return {"bullets": ["AI summary bullet"]}
 
         ai.generate_commentary = spy_commentary  # type: ignore[method-assign]
+        ai.generate_batch_commentary = spy_batch_commentary  # type: ignore[method-assign]
         ai.generate_innings_summary = spy_summary  # type: ignore[method-assign]
 
         sim = BallSimulator(settings=settings, store=store, hub=hub, ai_service=ai)
 
-        # Zero viewers connected -> emit a SIX (normally triggers AI commentary)
+        # Zero viewers connected -> complete a full over (including 4/6/W) -> 0 AI calls
         assert await hub.get_viewer_count("demo") == 0
-        await sim.emit_single_ball("demo", forced_outcome="6")
+        for outcome in ("6", "4", "W", "0", "1", "2"):
+            await sim.emit_single_ball("demo", forced_outcome=outcome)
         await asyncio.sleep(0.1)
 
         assert len(ai_calls) == 0, f"Expected 0 AI calls with 0 viewers, got {ai_calls}"
 
-        # Now add 1 viewer -> AI commentary SHOULD be called for a SIX
+        # Now add 1 viewer -> full over triggers exactly 1 batched AI call (and never per-ball)
         await hub.register_viewer("demo", "conn-1", ttl_seconds=30)
         assert await hub.get_viewer_count("demo") == 1
-        await sim.emit_single_ball("demo", forced_outcome="6")
+        for outcome in ("6", "4", "0", "1", "2", "1"):
+            await sim.emit_single_ball("demo", forced_outcome=outcome)
         await asyncio.sleep(0.1)
 
-        assert "commentary" in ai_calls, "Expected AI call when viewer is connected"
+        assert ai_calls == ["batch:6"], f"Expected 1 batched AI call when viewer is connected, got {ai_calls}"
 
         # Cleanup viewer -> count returns to 0
         await hub.remove_viewer("demo", "conn-1")
@@ -168,15 +175,24 @@ def test_p4_2_all_time_leaderboard_survives_restart_and_hides_user_ids():
                 assert p.status_code == 201
                 for i in range(1, 11):
                     await app.state.store.append_ball(
+                        match_id="demo", innings=1, over_num=(i - 1) // 6, ball_in_over=((i - 1) % 6) + 1,
+                        is_legal=True, runs=0, extras=0, extra_type=None,
+                        is_wicket=True, wicket_type="bowled", batter=f"A{i}", bowler="M. Starc",
+                    )
+                for i in range(1, 11):
+                    await app.state.store.append_ball(
                         match_id="demo", innings=2, over_num=(i - 1) // 6, ball_in_over=((i - 1) % 6) + 1,
                         is_legal=True, runs=0, extras=0, extra_type=None,
                         is_wicket=True, wicket_type="bowled", batter=f"B{i}", bowler="J. Bumrah",
                     )
                 await app.state.simulator.recover_unscored_predictions("demo")
 
-                # Trigger match restart (creates new match ID)
+                # Trigger next game on 'demo' (keeps ID 'demo', increments game_no & seq)
                 ev = await app.state.simulator.emit_single_ball("demo", forced_outcome="4")
-                assert ev is not None and ev.match_id != "demo"
+                assert ev is not None
+                assert ev.match_id == "demo"
+                assert ev.game_no == 2
+                assert ev.seq > 10
 
                 # Public all-time leaderboard MUST still contain Legend Fan's 10 pts
                 lb_all = await client.get("/api/leaderboard")

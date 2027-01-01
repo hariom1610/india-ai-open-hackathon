@@ -3,17 +3,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  HelpCircle,
   Loader2,
   Mic,
   MicOff,
   Send,
   ShieldCheck,
-  Sparkles,
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { TextMorph } from "@/components/motion-primitives/text-morph";
 import { ApiError, api } from "@/lib/api";
-import { TextEffect, TextMorph } from "./motion";
+import type { Scoreboard } from "@/lib/types";
+import { OnceTextEffect } from "./OnceTextEffect";
 
 interface QaEntry {
   id: string;
@@ -24,6 +26,7 @@ interface QaEntry {
 
 interface AskTabProps {
   matchId: string;
+  scoreboard: Scoreboard | null;
 }
 
 interface SpeechRecognitionResultLike {
@@ -60,7 +63,7 @@ const SUGGESTED_PROMPTS = [
   "Summarize the last few deliveries.",
 ];
 
-export function AskTab({ matchId }: AskTabProps) {
+export function AskTab({ matchId, scoreboard }: AskTabProps) {
   const [question, setQuestion] = useState("");
   const [history, setHistory] = useState<QaEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -120,7 +123,7 @@ export function AskTab({ matchId }: AskTabProps) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError("Could not answer right now. Please check your connection.");
+        setError("Could not answer right now. Check your connection");
       }
     } finally {
       setLoading(false);
@@ -146,7 +149,7 @@ export function AskTab({ matchId }: AskTabProps) {
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setError("Voice input is not supported in this browser.");
+      setError("Voice input is not supported in this browser");
       return;
     }
 
@@ -164,7 +167,7 @@ export function AskTab({ matchId }: AskTabProps) {
       };
       recognition.onerror = () => {
         setListening(false);
-        setError("Could not capture voice input. Please try typing instead.");
+        setError("Could not capture voice input. Try typing instead");
       };
       recognition.onend = () => {
         setListening(false);
@@ -174,21 +177,22 @@ export function AskTab({ matchId }: AskTabProps) {
       recognition.start();
     } catch {
       setListening(false);
-      setError("Unable to start microphone. Check microphone permissions.");
+      setError("Unable to start microphone. Check microphone permissions");
     }
   };
 
   return (
-    <section className="space-y-4">
-      <div className="kb-surface rounded-xl p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+    <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      {/* Ask composer */}
+      <div className="kb-surface rounded-2xl p-5 lg:col-span-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-ink">
-              <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
-              <TextEffect onceKey="ask-heading">Ask the Match</TextEffect>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+              <HelpCircle className="h-4 w-4 text-primary" strokeWidth={1.5} aria-hidden="true" />
+              Ask the match
             </h2>
-            <p className="text-xs text-muted">
-              Grounded strictly in recorded match data — ask by text or voice.
+            <p className="mt-0.5 text-xs text-muted">
+              Grounded strictly in live match records.
             </p>
           </div>
 
@@ -201,38 +205,32 @@ export function AskTab({ matchId }: AskTabProps) {
                 if (!next) window.speechSynthesis.cancel();
               }}
               aria-pressed={speakAloud}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 speakAloud
                   ? "border-primary-line bg-primary-tint text-primary"
-                  : "border-line bg-surface text-muted hover:text-ink hover:bg-surface-subtle"
+                  : "border-line bg-surface text-muted hover:bg-surface-subtle hover:text-ink"
               }`}
             >
               {speakAloud ? (
-                <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Volume2 className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
               ) : (
-                <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                <VolumeX className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
               )}
-              <TextMorph>{speakAloud ? "Read Aloud On" : "Read Aloud"}</TextMorph>
+              <TextMorph>{speakAloud ? "Read aloud on" : "Read aloud"}</TextMorph>
             </button>
           )}
         </div>
 
-        {/* Suggested prompts */}
-        <div className="mt-3 flex flex-wrap gap-2">
-          {SUGGESTED_PROMPTS.map((prompt) => (
-            <button
-              key={prompt}
-              type="button"
-              disabled={loading}
-              onClick={() => void askQuestion(prompt)}
-              className="rounded-full border border-line bg-surface-subtle px-3 py-1 text-[11px] font-medium text-ink transition hover:border-primary-line hover:text-primary disabled:opacity-50"
-            >
-              {prompt}
-            </button>
-          ))}
-        </div>
+        {scoreboard && (
+          <div className="mt-3 rounded-xl border border-line bg-surface-subtle px-3 py-2 text-xs text-muted tabular-nums">
+            Live context:{" "}
+            <strong className="font-medium text-ink">
+              {scoreboard.batting_team} {scoreboard.runs}/{scoreboard.wickets}
+            </strong>{" "}
+            ({scoreboard.overs} ov · CRR {scoreboard.run_rate.toFixed(2)})
+          </div>
+        )}
 
-        {/* Input form */}
         <form onSubmit={handleSubmit} className="mt-4 flex items-center gap-2">
           <label htmlFor="ask-input" className="sr-only">
             Ask a question about the match
@@ -242,12 +240,8 @@ export function AskTab({ matchId }: AskTabProps) {
             type="text"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder={
-              listening
-                ? "Listening... speak your question"
-                : "Ask about score, batters, overs, or wickets..."
-            }
-            className="flex-1 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-primary"
+            placeholder={listening ? "Listening" : "Ask a question"}
+            className="h-10 flex-1 rounded-xl border border-line bg-surface px-3.5 text-sm text-ink placeholder:text-muted focus:border-primary"
           />
 
           <button
@@ -258,96 +252,107 @@ export function AskTab({ matchId }: AskTabProps) {
             title={
               speechSupported
                 ? listening
-                  ? "Listening — click to stop"
-                  : "Ask with your voice"
+                  ? "Stop voice input"
+                  : "Ask with voice"
                 : "Voice input unsupported in this browser"
             }
-            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border transition ${
+            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors duration-150 ${
               listening
                 ? "border-wicket bg-wicket-tint text-wicket"
                 : speechSupported
                 ? "border-line bg-surface text-ink hover:border-primary-line hover:text-primary"
-                : "border-line bg-surface-subtle text-muted cursor-not-allowed"
+                : "cursor-not-allowed border-line bg-surface-subtle text-muted"
             }`}
           >
-            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            {listening ? <MicOff className="h-4 w-4" strokeWidth={1.5} /> : <Mic className="h-4 w-4" strokeWidth={1.5} />}
           </button>
 
           <button
             type="submit"
             disabled={loading || !question.trim()}
             aria-label="Ask question"
-            className="kb-btn-primary inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg disabled:opacity-50"
+            className="kb-btn-primary inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl disabled:opacity-50"
           >
             {loading ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
-              <Send className="h-4 w-4" />
+              <Send className="h-4 w-4" strokeWidth={1.5} />
             )}
           </button>
         </form>
 
+        <div className="mt-4 flex flex-wrap gap-2">
+          {SUGGESTED_PROMPTS.map((prompt) => (
+            <button
+              key={prompt}
+              type="button"
+              disabled={loading}
+              onClick={() => void askQuestion(prompt)}
+              className="rounded-lg border border-line bg-surface-subtle px-3 py-1.5 text-left text-xs font-medium text-ink transition-colors duration-150 hover:border-primary-line hover:text-primary disabled:opacity-50"
+            >
+              {prompt}
+            </button>
+          ))}
+        </div>
+
         {!speechSupported && (
-          <p className="mt-2 text-[11px] text-muted">
-            Voice input uses the Web Speech API (available in Chrome, Edge, and Safari).
+          <p className="mt-3 text-[11px] text-muted">
+            Voice input uses the Web Speech API (Chrome, Edge, and Safari).
           </p>
         )}
 
         {error && (
           <div
             role="alert"
-            className="mt-3 flex items-start gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-3 py-2 text-xs text-wicket"
+            className="mt-3 flex items-start gap-2 rounded-xl border border-wicket-line bg-wicket-tint px-3 py-2 text-xs text-wicket"
           >
-            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
       </div>
 
-      {/* Q&A Answers */}
-      {history.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line bg-surface px-6 py-10 text-center">
-          <Sparkles className="h-7 w-7 text-muted" aria-hidden="true" />
-          <TextEffect
-            as="p"
-            onceKey="ask-empty-title"
-            className="mt-2 text-sm font-semibold text-ink"
-          >
-            Ask anything about the live game
-          </TextEffect>
-          <p className="mt-1 text-xs text-muted">
-            Answers are grounded strictly in verified ball-by-ball records.
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-3" aria-live="polite">
-          {history.map((item) => (
-            <article
-              key={item.id}
-              className="kb-surface rounded-xl p-4"
+      {/* Answers */}
+      <div className="lg:col-span-7">
+        {history.length === 0 ? (
+          <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface px-6 py-12 text-center">
+            <HelpCircle className="h-6 w-6 text-muted" strokeWidth={1.5} aria-hidden="true" />
+            <OnceTextEffect
+              as="p"
+              onceKey="ask-empty-title"
+              className="mt-2.5 text-sm font-semibold text-ink"
             >
-              <p className="text-xs font-semibold text-four">
-                Q: {item.question}
-              </p>
-              <p className="mt-2 text-sm leading-relaxed text-ink">
-                {item.answer}
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
-                    item.grounded
-                      ? "border-primary-line bg-primary-tint text-primary"
-                      : "border-six-line bg-six-tint text-six"
-                  }`}
-                >
-                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                  {item.grounded ? "Grounded in Match Data" : "Limited Context"}
-                </span>
-              </div>
-            </article>
-          ))}
-        </div>
-      )}
+              Ask about the live game
+            </OnceTextEffect>
+            <p className="mt-1 text-xs text-muted">
+              Answers come strictly from verified ball-by-ball records.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-3" aria-live="polite">
+            {history.map((item) => (
+              <article key={item.id} className="kb-surface rounded-2xl p-5">
+                <p className="text-xs font-medium text-four">{item.question}</p>
+                <p className="mt-2 text-sm leading-relaxed text-ink">
+                  {item.answer}
+                </p>
+                <div className="mt-3">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      item.grounded
+                        ? "border-primary-line bg-primary-tint text-primary"
+                        : "border-six-line bg-six-tint text-six"
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                    {item.grounded ? "Grounded in match data" : "Limited context"}
+                  </span>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

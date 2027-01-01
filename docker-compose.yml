@@ -25,8 +25,9 @@ services:
       REQUIRE_SHARED_STORE: ${REQUIRE_SHARED_STORE:-true}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:3000,http://localhost}
-      SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
-      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-false}
+      WS_MAX_CONNECTIONS_PER_IP: ${WS_MAX_CONNECTIONS_PER_IP:-200}
+      SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.0}
+      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-true}
     depends_on:
       redis:
         condition: service_healthy
@@ -52,8 +53,9 @@ services:
       REQUIRE_SHARED_STORE: ${REQUIRE_SHARED_STORE:-true}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:3000,http://localhost}
-      SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
-      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-false}
+      WS_MAX_CONNECTIONS_PER_IP: ${WS_MAX_CONNECTIONS_PER_IP:-200}
+      SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.0}
+      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-true}
     depends_on:
       redis:
         condition: service_healthy
@@ -68,10 +70,16 @@ services:
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
+    environment:
+      WS_MAX_CONNECTIONS_PER_IP: ${WS_MAX_CONNECTIONS_PER_IP:-200}
     ports:
       - "8080:80"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf.template:ro
+    command:
+      - /bin/sh
+      - -c
+      - 'limit="$${WS_MAX_CONNECTIONS_PER_IP:-200}"; case "$${limit}" in ""|*[!0-9]*|0*) echo "Invalid WS_MAX_CONNECTIONS_PER_IP: $${limit}" >&2; exit 1 ;; esac; sed "s/limit_conn ws_conn_limit [0-9][0-9]*;/limit_conn ws_conn_limit $${limit};/" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf && nginx -t && exec nginx -g "daemon off;"'
     depends_on:
       api-1:
         condition: service_healthy

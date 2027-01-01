@@ -92,7 +92,7 @@ class LLMRateLimiter:
         self,
         small_model: str = "gemini-3.1-flash-lite",
         mid_model: str = "gemini-3.5-flash-lite",
-        big_model: str = "helium",
+        big_model: str = "gemini-helium",
         redis_client: Any | None = None,
         store: Any | None = None,
         clock: Callable[[], float] | None = None,

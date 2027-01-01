@@ -14,10 +14,11 @@ import {
   ShieldCheck,
   Zap,
 } from "lucide-react";
+import { SlidingNumber } from "@/components/motion-primitives/sliding-number";
+import { TextMorph } from "@/components/motion-primitives/text-morph";
 import { ApiError, api } from "@/lib/api";
-import type { Ball, QuotaHealthResponse, Scoreboard, TierQuota } from "@/lib/types";
 import { formatOverBall, getBallBadge } from "@/lib/ballFormat";
-import { AnimatedNumber, TextEffect, TextMorph } from "./motion";
+import type { Ball, QuotaHealthResponse, Scoreboard, TierQuota } from "@/lib/types";
 
 interface AdminTabProps {
   matchId: string;
@@ -43,6 +44,7 @@ function MeterBar({
   limit: number;
 }) {
   const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const ratio = pct > 0 ? Math.max(0.03, pct / 100) : 0;
   const barColor =
     pct >= 90
       ? "bg-wicket"
@@ -52,17 +54,17 @@ function MeterBar({
 
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between text-[11px] tabular-nums">
-        <span className="font-semibold tracking-wide text-muted">{label}</span>
+      <div className="flex items-center justify-between text-xs tabular-nums">
+        <span className="font-medium text-muted">{label}</span>
         <span className="text-ink">
           {used.toLocaleString()} / {limit.toLocaleString()}{" "}
           <span className="text-muted">({pct}%)</span>
         </span>
       </div>
-      <div className="h-2 w-full overflow-hidden rounded-full bg-surface border border-line">
+      <div className="h-2 w-full overflow-hidden rounded-full border border-line bg-surface">
         <div
-          className={`h-full transition-all duration-300 ${barColor}`}
-          style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
+          className={`kb-progress-fill h-full w-full ${barColor}`}
+          style={{ transform: `scaleX(${ratio})` }}
         />
       </div>
     </div>
@@ -71,12 +73,10 @@ function MeterBar({
 
 function TierCard({ title, tier }: { title: string; tier: TierQuota }) {
   return (
-    <div className="kb-surface-subtle rounded-xl p-4 space-y-3">
+    <div className="kb-surface-subtle space-y-3 rounded-xl p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-primary">
-          {title}
-        </h3>
-        <span className="rounded border border-line bg-surface px-2 py-0.5 text-[10px] font-mono text-ink">
+        <h3 className="text-xs font-semibold text-primary">{title}</h3>
+        <span className="rounded-md border border-line bg-surface px-2 py-0.5 font-mono text-[11px] text-ink">
           {tier.model}
         </span>
       </div>
@@ -132,7 +132,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
       }
     } catch (err) {
       setQuotaError(
-        err instanceof ApiError ? err.message : "Failed to load quota metrics."
+        err instanceof ApiError ? err.message : "Failed to load quota metrics"
       );
     } finally {
       setLoadingQuota(false);
@@ -173,7 +173,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
       void fetchQuota(false);
     } catch (err) {
       setSimError(
-        err instanceof ApiError ? err.message : "Unable to update simulator."
+        err instanceof ApiError ? err.message : "Unable to update simulator"
       );
     } finally {
       setSimBusy(null);
@@ -190,31 +190,31 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
       void fetchQuota(false);
     } catch (err) {
       setSimError(
-        err instanceof ApiError ? err.message : "Unable to emit simulated ball."
+        err instanceof ApiError ? err.message : "Unable to emit simulated ball"
       );
     } finally {
       setSimBusy(null);
     }
   };
 
-  const previewBalls = recentBalls.slice(0, 5);
+  const previewBalls = recentBalls.slice(0, 6);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Simulation Controls */}
-      <section className="kb-surface rounded-xl p-4 sm:p-5">
+      <section className="kb-surface rounded-2xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-primary-line bg-primary-tint text-primary">
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-primary-line bg-primary-tint text-primary">
+              <ShieldCheck className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-ink">
-                <TextEffect onceKey="admin-sim-heading">Match Simulator Control</TextEffect>
+              <h2 className="text-base font-semibold text-ink">
+                Match simulator control
               </h2>
               <p className="text-xs text-muted">
                 Stream deliveries automatically or trigger one on{" "}
-                <code className="rounded border border-line bg-surface-subtle px-1.5 py-0.5 text-[11px] text-ink">
+                <code className="rounded-md border border-line bg-surface-subtle px-1.5 py-0.5 text-[11px] text-ink">
                   {matchId}
                 </code>
               </p>
@@ -222,16 +222,16 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
           </div>
 
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10px] font-semibold uppercase tracking-wider ${
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium ${
               simRunning
                 ? "border-primary-line bg-primary-tint text-primary"
                 : "border-line bg-surface-subtle text-muted"
             }`}
           >
-            <Radio className="h-3 w-3" aria-hidden="true" />
+            <Radio className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
             <TextMorph>
               {simRunning === null
-                ? "Checking..."
+                ? "Checking"
                 : simRunning
                 ? "Running"
                 : "Paused"}
@@ -240,46 +240,45 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-12">
-          <div className="kb-surface-subtle md:col-span-7 rounded-xl p-3 flex flex-wrap items-center gap-2">
+          <div className="kb-surface-subtle flex flex-wrap items-center gap-2 rounded-xl p-3 md:col-span-7">
             <button
               type="button"
               onClick={() => void handleToggleAutoSim("start")}
               disabled={simBusy !== null || simRunning === true}
-              className="kb-btn-primary inline-flex flex-1 min-w-[130px] items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+              className="kb-btn-primary inline-flex h-10 min-w-[130px] flex-1 items-center justify-center gap-2 rounded-lg px-4 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-45"
             >
               {simBusy === "start" ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <Play className="h-4 w-4" />
+                <Play className="h-4 w-4" strokeWidth={1.5} />
               )}
-              Start Stream
+              Start stream
             </button>
 
             <button
               type="button"
               onClick={() => void handleToggleAutoSim("stop")}
               disabled={simBusy !== null || simRunning === false}
-              className="inline-flex flex-1 min-w-[120px] items-center justify-center gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-4 py-2 text-sm font-semibold text-wicket transition hover:bg-surface disabled:opacity-40 disabled:cursor-not-allowed"
+              className="inline-flex h-10 min-w-[120px] flex-1 items-center justify-center gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-4 text-sm font-medium text-wicket transition-colors duration-150 hover:bg-surface disabled:cursor-not-allowed disabled:opacity-40"
             >
               {simBusy === "stop" ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <Pause className="h-4 w-4" />
+                <Pause className="h-4 w-4" strokeWidth={1.5} />
               )}
-              Pause Stream
+              Pause stream
             </button>
           </div>
 
-          <div className="kb-surface-subtle md:col-span-5 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="kb-surface-subtle flex items-center justify-between gap-3 rounded-xl px-4 py-3 md:col-span-5">
             <div>
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Score Snapshot
-              </p>
-              <p className="mt-0.5 text-lg font-bold text-ink tabular-nums">
+              <p className="text-xs text-muted">Score snapshot</p>
+              <div className="mt-0.5 inline-flex items-baseline text-lg font-semibold text-ink tabular-nums">
                 {scoreboard ? (
                   <>
-                    <AnimatedNumber value={scoreboard.runs} />/
-                    <AnimatedNumber value={scoreboard.wickets} />
+                    <SlidingNumber value={scoreboard.runs} />
+                    <span className="mx-0.5 font-normal text-muted">/</span>
+                    <SlidingNumber value={scoreboard.wickets} />
                     <span className="ml-1.5 text-xs font-normal text-muted">
                       ({scoreboard.overs} ov)
                     </span>
@@ -287,24 +286,22 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
                 ) : (
                   "—"
                 )}
-              </p>
+              </div>
             </div>
             <div className="text-right">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Balls
-              </p>
-              <p className="mt-0.5 text-lg font-bold text-primary tabular-nums">
-                <AnimatedNumber value={scoreboard?.last_seq ?? 0} />
-              </p>
+              <p className="text-xs text-muted">Balls</p>
+              <div className="mt-0.5 text-lg font-semibold text-primary tabular-nums">
+                <SlidingNumber value={scoreboard?.last_seq ?? 0} />
+              </div>
             </div>
           </div>
         </div>
 
         {/* Instant Delivery Triggers */}
         <div className="mt-4">
-          <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted">
-            <Zap className="h-3.5 w-3.5 text-six" aria-hidden="true" />
-            Fire Instant Delivery
+          <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted">
+            <Zap className="h-3.5 w-3.5 text-six" strokeWidth={1.5} aria-hidden="true" />
+            Fire instant delivery
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             {INSTANT_OUTCOMES.map((item) => {
@@ -315,17 +312,17 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
                   type="button"
                   onClick={() => void handleInstantBall(item.code)}
                   disabled={simBusy !== null}
-                  className={`rounded-lg border px-3 py-2 text-left transition disabled:opacity-50 ${item.style}`}
+                  className={`rounded-xl border px-3 py-2.5 text-left transition-colors duration-150 disabled:opacity-50 ${item.style}`}
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <span className="text-sm font-bold">{item.label}</span>
+                    <span className="text-sm font-semibold">{item.label}</span>
                     {busy ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <span className="text-xs font-mono opacity-80">{item.code}</span>
+                      <span className="font-mono text-xs opacity-80">{item.code}</span>
                     )}
                   </div>
-                  <p className="text-[10px] opacity-80">{item.sub}</p>
+                  <p className="text-[11px] opacity-80">{item.sub}</p>
                 </button>
               );
             })}
@@ -333,37 +330,35 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
         </div>
 
         {simMessage && (
-          <div className="mt-3.5 flex items-center gap-2 rounded-lg border border-primary-line bg-primary-tint px-3.5 py-2 text-xs text-primary">
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-primary-line bg-primary-tint px-3.5 py-2 text-xs text-primary">
+            <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
             <span>{simMessage}</span>
           </div>
         )}
         {simError && (
-          <div className="mt-3.5 flex items-center gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-3.5 py-2 text-xs text-wicket">
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-wicket-line bg-wicket-tint px-3.5 py-2 text-xs text-wicket">
+            <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
             <span>{simError}</span>
           </div>
         )}
 
         {previewBalls.length > 0 && (
-          <div className="mt-4 border-t border-line pt-3">
-            <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
-              Latest Deliveries
-            </p>
+          <div className="mt-4 border-t border-line pt-3.5">
+            <p className="mb-2 text-xs font-medium text-muted">Latest deliveries</p>
             <div className="flex flex-wrap gap-2">
               {previewBalls.map((ball) => {
                 const badge = getBallBadge(ball);
                 return (
                   <div
                     key={ball.seq}
-                    className="kb-surface-subtle inline-flex items-center gap-2 rounded-full pl-1 pr-3 py-1"
+                    className="kb-surface-subtle inline-flex items-center gap-2 rounded-lg py-1 pl-1 pr-2.5"
                   >
                     <span
-                      className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums ${badge.className}`}
+                      className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums ${badge.className}`}
                     >
                       {badge.label}
                     </span>
-                    <span className="text-[11px] text-ink tabular-nums">
+                    <span className="text-xs text-ink tabular-nums">
                       {formatOverBall(ball)}{" "}
                       <span className="text-muted">{ball.batter}</span>
                     </span>
@@ -376,17 +371,17 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
       </section>
 
       {/* AI Quota Health */}
-      <section className="kb-surface rounded-xl p-4 sm:p-5">
+      <section className="kb-surface rounded-2xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-primary-line bg-primary-tint text-primary">
-              <Activity className="h-4 w-4" aria-hidden="true" />
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-primary-line bg-primary-tint text-primary">
+              <Activity className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-ink">
-                <TextEffect onceKey="admin-quota-heading">AI Quota Telemetry</TextEffect>
+              <h2 className="text-base font-semibold text-ink">
+                AI quota telemetry
               </h2>
-              <p className="text-[11px] text-muted tabular-nums">
+              <p className="text-xs text-muted tabular-nums">
                 {lastUpdated ? `Last synced at ${lastUpdated}` : "Auto-syncing every 10s"}
               </p>
             </div>
@@ -396,7 +391,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
             type="button"
             onClick={() => void fetchQuota(true)}
             disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-surface-subtle disabled:opacity-70"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-xs font-medium text-ink transition-colors duration-150 hover:bg-surface-subtle disabled:opacity-70"
           >
             {justRefreshed && !isRefreshing ? (
               <Check className="h-3.5 w-3.5 text-primary" />
@@ -407,7 +402,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
             )}
             <TextMorph>
               {isRefreshing
-                ? "Refreshing..."
+                ? "Refreshing"
                 : justRefreshed
                 ? "Updated"
                 : "Refresh"}
@@ -416,8 +411,8 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
         </div>
 
         {quotaError && (
-          <div className="mt-3.5 flex items-center gap-2 rounded-lg border border-wicket-line bg-wicket-tint px-3.5 py-2 text-xs text-wicket">
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-wicket-line bg-wicket-tint px-3.5 py-2 text-xs text-wicket">
+            <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
             <span>{quotaError}</span>
           </div>
         )}
@@ -431,10 +426,7 @@ export function AdminTab({ matchId, scoreboard, recentBalls = [] }: AdminTabProp
         ) : loadingQuota ? (
           <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-3">
             {[1, 2, 3].map((i) => (
-              <div
-                key={i}
-                className="kb-surface-subtle h-36 animate-pulse rounded-xl"
-              />
+              <div key={i} className="kb-surface-subtle h-36 rounded-xl" />
             ))}
           </div>
         ) : null}

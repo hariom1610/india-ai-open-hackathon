@@ -8,6 +8,7 @@ export type UserRole = "fan" | "admin";
 export type MatchStatus = "upcoming" | "live" | "completed";
 export type InningsNumber = 1 | 2;
 export type PredictionBucket = "0-5" | "6-10" | "11+";
+export type PredictionStatus = "pending" | "scored" | "void";
 export type ExtraType = "wide" | "noball" | "bye" | "legbye" | "penalty";
 
 export interface HealthResponse {
@@ -68,6 +69,7 @@ export interface Match {
   team_b: string;
   status: MatchStatus;
   current_innings: InningsNumber;
+  current_game_no?: number;
   created_at?: string | null;
 }
 
@@ -78,6 +80,7 @@ export interface MatchesResponse {
 export interface Ball {
   id?: number | null;
   match_id: string;
+  game_no?: number;
   seq: number;
   innings: InningsNumber;
   over_num: number;
@@ -116,6 +119,7 @@ export interface BowlerStats {
 
 export interface Scoreboard {
   match_id: string;
+  game_no?: number;
   team_a: string;
   team_b: string;
   batting_team: string;
@@ -147,12 +151,15 @@ export interface PredictionCreateRequest {
 export interface PredictionRecord {
   id?: number | null;
   match_id: string;
+  game_no?: number;
   user_id: string;
   innings: InningsNumber;
   over_num: number;
   bucket: PredictionBucket;
   points?: number | null;
   scored: boolean;
+  status?: PredictionStatus;
+  void_reason?: string | null;
   created_at?: string | null;
 }
 
@@ -190,6 +197,7 @@ export interface ChatHistoryResponse {
 
 export interface InningsSummaryRecord {
   match_id: string;
+  game_no?: number;
   innings: InningsNumber;
   highlights: Record<string, unknown> | string[];
   created_at?: string | null;
@@ -231,6 +239,7 @@ export interface AdminMetricsResponse {
 export interface WsBallEvent {
   type: "ball";
   match_id: string;
+  game_no?: number;
   seq: number;
   innings: InningsNumber;
   over_num: number;
@@ -251,6 +260,7 @@ export interface WsBallEvent {
 export interface WsCommentaryUpdateEvent {
   type: "commentary_update";
   match_id: string;
+  game_no?: number;
   seq: number;
   commentary: string;
 }
@@ -258,6 +268,7 @@ export interface WsCommentaryUpdateEvent {
 export interface WsLeaderboardUpdateEvent {
   type: "leaderboard_update";
   match_id: string;
+  game_no?: number;
   innings: InningsNumber;
   over: number;
   leaderboard: LeaderboardEntry[];
@@ -266,6 +277,7 @@ export interface WsLeaderboardUpdateEvent {
 export interface WsInningsSummaryEvent {
   type: "innings_summary";
   match_id: string;
+  game_no?: number;
   innings: InningsNumber;
   highlights: Record<string, unknown> | string[];
 }
@@ -286,11 +298,11 @@ export interface WsScoreboardEvent {
   scoreboard: Scoreboard;
 }
 
-export interface WsMatchSwitchEvent {
-  type: "match_switch";
+export interface WsReplayCompleteEvent {
+  type: "replay_complete";
   match_id: string;
-  new_match_id: string;
-  reason?: string | null;
+  game_no?: number;
+  last_seq: number;
 }
 
 export interface WsErrorEvent {
@@ -306,7 +318,7 @@ export type WsEvent =
   | WsInningsSummaryEvent
   | WsChatMessageEvent
   | WsScoreboardEvent
-  | WsMatchSwitchEvent
+  | WsReplayCompleteEvent
   | WsErrorEvent;
 
 export type ConnectionStatus = "live" | "reconnecting" | "offline";
